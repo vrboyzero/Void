@@ -18,7 +18,7 @@ import { appendFile, lstat, mkdir, readdir, rename, rmdir, stat, writeFile } fro
 import path from "node:path";
 import { writeFileAtomic } from "./atomic-file.js";
 import { assertPromptRenderable, PROMPT_VARIABLES } from "./facet.js";
-import { loadFacetFiles, loadSavedFacetView, saveFacetSelection, saveFirstMeetingState, saveProfileSuspension } from "./facet-store.js";
+import { loadFacetFiles, loadSavedFacetView, saveFacetSelection, saveFirstMeetingState, saveProfileSuspension, type UnreadableFacetFile } from "./facet-store.js";
 import { DEFAULT_PROMPT_MAX_CHARACTERS } from "./plugin.js";
 import { SoulProfileError, parseSoulDocument, resolveAgentDirectory } from "./profile.js";
 import { LEGION_TEAMS_DIRECTORY, loadProfileReferences, type ProfileReferences } from "./references.js";
@@ -247,9 +247,19 @@ async function summarizeProfile(dataDir: string, record: SoulRecord, bindings: R
   };
 }
 
-/** 模组库列表：id 排序，带上「谁在用」。 */
-export async function loadFacetSummaries(dataDir: string): Promise<FacetSummary[]> {
-  const files = await loadFacetFiles(dataDir);
+/**
+ * 模组库列表：id 排序，带上「谁在用」。
+ *
+ * 读不了的文件**单独一篮**，不混进条目：混进去就分不清「没放这个模组」和「放了但写坏了」，
+ * 而人拿着后一种信息才知道去修哪个文件。
+ */
+export interface FacetLibrary {
+  facets: FacetSummary[];
+  unreadable: readonly UnreadableFacetFile[];
+}
+
+export async function loadFacetSummaries(dataDir: string): Promise<FacetLibrary> {
+  const { files, unreadable } = await loadFacetFiles(dataDir);
   const registry = await loadSoulRegistry(dataDir);
   const usedBy = new Map<string, string[]>();
   for (const record of registry.values()) {
@@ -257,21 +267,24 @@ export async function loadFacetSummaries(dataDir: string): Promise<FacetSummary[
     if (view.saved.facetId === null) continue;
     usedBy.set(view.saved.facetId, [...(usedBy.get(view.saved.facetId) ?? []), record.id]);
   }
-  return [...files.values()]
-    .map((entry) => ({
-      id: entry.card.id,
-      name: entry.card.frontMatter.name,
-      summary: entry.card.frontMatter.summary,
-      revision: revisionOf(entry.raw),
-      usedBy: (usedBy.get(entry.card.id) ?? []).sort(),
-    }))
-    .sort((a, b) => a.id.localeCompare(b.id));
+  return {
+    facets: [...files.values()]
+      .map((entry) => ({
+        id: entry.card.id,
+        name: entry.card.frontMatter.name,
+        summary: entry.card.frontMatter.summary,
+        revision: revisionOf(entry.raw),
+        usedBy: (usedBy.get(entry.card.id) ?? []).sort(),
+      }))
+      .sort((a, b) => a.id.localeCompare(b.id)),
+    unreadable,
+  };
 }
 
 export async function loadFacetDetail(dataDir: string, facetId: string): Promise<FacetDetail> {
   const entry = await requireFacetFile(dataDir, facetId);
   const summaries = await loadFacetSummaries(dataDir);
-  const summary = summaries.find((item) => item.id === facetId);
+  const summary = summaries.facets.find((item) => item.id === facetId);
   return {
     id: entry.card.id,
     name: entry.card.frontMatter.name,
@@ -739,7 +752,7 @@ export async function selectFacetForProfile(dataDir: string, input: {
 }
 
 async function requireFacetFile(dataDir: string, facetId: string) {
-  const files = await loadFacetFiles(dataDir);
+  const { files } = await loadFacetFiles(dataDir);
   const entry = files.get(facetId);
   if (!entry) throw new SoulProfileError(`没有这个模组: ${facetId}`);
   return entry;

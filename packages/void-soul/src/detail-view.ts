@@ -10,7 +10,7 @@
 import path from "node:path";
 import type { Context } from "@deepseek-ai/cordis";
 import { SoulProfileError, resolveVoidDataRoot } from "./profile.js";
-import type { FacetDetail, FacetSummary, ProfileBodyView, ProfileDeletion, ProfileInspection, ProfileSummary, ProfileSuspension, ReclaimScopeEntry, SessionBindingSummary, SoulBodyHistoryEntry, SuspensionEntry } from "./soul-library.js";
+import type { FacetDetail, FacetLibrary, ProfileBodyView, ProfileDeletion, ProfileInspection, ProfileSummary, ProfileSuspension, ReclaimScopeEntry, SessionBindingSummary, SoulBodyHistoryEntry, SuspensionEntry } from "./soul-library.js";
 import { DELETION_LOG_FILE, RUNTIME_DIRECTORY_NAME, SOUL_HISTORY_DIRECTORY_NAME, SUSPENSION_LOG_FILE, TRASH_DIRECTORY_NAME } from "./soul-library.js";
 import type { ProfileReferences, TeamReference } from "./references.js";
 
@@ -82,10 +82,21 @@ interface ViewListItem {
   boundSessions?: readonly string[];
 }
 
+/**
+ * 列表结果。除了条目还能带一行**列表级**说明（「有 1 个模组文件读不出来」）。
+ *
+ * 塞进某一条里就会被当成那一条的属性，而读不出来的文件恰恰没有条目可挂。宿主两种形状都收
+ * （`void-entry` 的 `VoidDetailList`），只回数组的视图照旧能用。
+ */
+interface ViewList {
+  items: readonly ViewListItem[];
+  note?: string;
+}
+
 interface ViewSource {
   id: string;
   title: string;
-  list(profile: ViewProfile): Promise<readonly ViewListItem[]>;
+  list(profile: ViewProfile): Promise<readonly ViewListItem[] | ViewList>;
   detail(profile: ViewProfile & { itemId: string }): Promise<ViewBody>;
   save?(input: ViewProfile & { itemId: string; expectedRevision: number | string; changes: Readonly<Record<string, unknown>> }): Promise<ViewBody>;
   act?(input: ViewProfile & { itemId: string; actionId: string; args: Readonly<Record<string, unknown>>; expectedRevision?: number | string }): Promise<ViewBody>;
@@ -115,7 +126,7 @@ export interface SoulViewHost {
   saveProfileBody(input: { profileId: string; body: string; expectedRevision: string; note?: unknown }): Promise<ProfileSummary>;
   /** 回滚底线正文到留痕里的某一版（回滚本身也留痕）。 */
   restoreProfileBody(input: { profileId: string; revision: unknown; expectedRevision: string; note?: unknown }): Promise<ProfileSummary>;
-  listFacets(): Promise<FacetSummary[]>;
+  listFacets(): Promise<FacetLibrary>;
   loadFacet(facetId: string): Promise<FacetDetail>;
   saveFacet(input: { facetId: string; changes: Readonly<Record<string, unknown>>; expectedRevision: string }): Promise<FacetDetail>;
   listBindings(): Promise<SessionBindingSummary[]>;
@@ -671,13 +682,20 @@ export function createSoulViews(host: () => SoulViewHost | undefined): [ViewSour
     title: "模组库",
     async list(profile) {
       const service = checked(profile);
-      const summaries = await service.listFacets();
-      return summaries.map((item) => ({
+      const library = await service.listFacets();
+      const items = library.facets.map((item) => ({
         id: item.id,
         title: item.name,
         summary: item.summary,
         meta: `修订 ${item.revision} · ${item.usedBy.length} 个档案在用`,
       }));
+      if (library.unreadable.length === 0) return items;
+      // 坏文件必须说出来：不说就只剩「我的模组不见了」，而它其实就在目录里停着，只是没人能读。
+      // 这句话是列表级的（`note`），不是某一条的属性——它确实不属于任何一个能点开的模组。
+      return {
+        items,
+        note: `读不了的模组文件 ${library.unreadable.length} 个：${library.unreadable.map((problem) => `${problem.file}（${problem.reason}）`).join("；")}。修好开头那段 front matter 后刷新就会回到列表里。`,
+      };
     },
     async detail(input) {
       return facetBody(checked(input), input.itemId);

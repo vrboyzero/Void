@@ -266,7 +266,7 @@ describe("void-soul 人类管理入口", () => {
     await writeSoul(dataDir, "小贝");
     await writeFacet(dataDir, "开发专家.md", FACET);
     await selectFacetForProfile(dataDir, { profileId: "xiaobei", facetId: "facet_dev" });
-    const [summary] = await loadFacetSummaries(dataDir);
+    const [summary] = (await loadFacetSummaries(dataDir)).facets;
     expect(summary).toMatchObject({ id: "facet_dev", name: "开发专家", usedBy: ["xiaobei"] });
     const detail = await loadFacetDetail(dataDir, "facet_dev");
     const saved = await saveFacetMarkdown(dataDir, {
@@ -402,8 +402,25 @@ describe("void-soul 人类管理入口", () => {
     const { existsSync } = await import("node:fs");
     const root = await mkdtemp(path.join(tmpdir(), "void-soul-nofacets-"));
     roots.push(root);
-    await expect(loadFacetSummaries(root)).resolves.toEqual([]);
+    await expect(loadFacetSummaries(root)).resolves.toEqual({ facets: [], unreadable: [] });
     expect(existsSync(path.join(root, "agents"))).toBe(false);
+  });
+
+  // 2026-12-03 生产事故的回归：一份忘了写 front matter 的模组把整层库带走，面板上模组库与
+  // 灵魂档案两个视图同时报错。一个手写笔误只该让自己读不出来。
+  it("一份缺 front matter 的模组只让自己读不出来，别的照常列出", async () => {
+    const dataDir = await tempDataDir();
+    await writeSoul(dataDir, "小贝");
+    await writeFacet(dataDir, "开发专家.md", FACET);
+    await writeFacet(dataDir, "高维智者.md", "# 只有正文，忘了写 front matter\n");
+    const library = await loadFacetSummaries(dataDir);
+    expect(library.facets.map((item) => item.id)).toEqual(["facet_dev"]);
+    expect(library.unreadable).toEqual([
+      { file: path.join("agents", "facets", "高维智者.md"), reason: "档案缺少开头的 front matter" },
+    ]);
+    // 好文件照旧能选、能读详情：跳过坏文件不是把整层库标成不可用。
+    await selectFacetForProfile(dataDir, { profileId: "xiaobei", facetId: "facet_dev" });
+    expect((await loadFacetDetail(dataDir, "facet_dev")).name).toBe("开发专家");
   });
 });
 

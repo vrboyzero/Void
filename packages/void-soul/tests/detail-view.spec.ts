@@ -221,7 +221,10 @@ function fakeHost(overrides: Partial<SoulViewHost> = {}) {
     },
     async listFacets() {
       calls.push({ method: "listFacets", input: undefined });
-      return facetState.map(({ body: _body, markdown: _markdown, ...rest }): FacetSummary => ({ ...rest }));
+      return {
+        facets: facetState.map(({ body: _body, markdown: _markdown, ...rest }): FacetSummary => ({ ...rest })),
+        unreadable: [],
+      };
     },
     async loadFacet(facetId) {
       calls.push({ method: "loadFacet", input: facetId });

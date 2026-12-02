@@ -28,7 +28,7 @@ describe("voidSoul（面板门面）", () => {
     roots.push(root);
     const service = new SoulLibrary(new Context(), { dataDir: root });
     expect(await service.listProfiles()).toEqual([]);
-    expect(await service.listFacets()).toEqual([]);
+    expect(await service.listFacets()).toEqual({ facets: [], unreadable: [] });
     expect(existsSync(path.join(root, "agents"))).toBe(false);
   });
 

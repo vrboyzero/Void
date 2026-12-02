@@ -30,7 +30,7 @@ import {
   setProfileSuspended,
   unbindSession,
   type FacetDetail,
-  type FacetSummary,
+  type FacetLibrary,
   type ProfileBodyView,
   type ProfileDeletion,
   type ProfileInspection,
@@ -124,7 +124,7 @@ export class SoulLibrary extends Service {
     return restoreProfileBody(this.requireDataDir(), input);
   }
 
-  async listFacets(): Promise<FacetSummary[]> {
+  async listFacets(): Promise<FacetLibrary> {
     return loadFacetSummaries(this.requireDataDir());
   }
 

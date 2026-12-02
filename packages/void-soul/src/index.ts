@@ -107,7 +107,7 @@ export {
 } from "./facet.js";
 export { AppliedPromptRegistry } from "./applied-prompts.js";
 export { facetViewRegistration, loadFacetLibrary, loadFacetRegistrations, loadFirstMeetingView, loadProfileFacetRegistrations, loadSavedFacetView, saveFacetSelection, saveFirstMeetingState, saveProfileFacetSelection, saveProfileSuspension, type FacetWidgetRegistration, type FirstMeetingView, type StoredFacetView } from "./facet-store.js";
-export { loadFacetFiles, type FacetFile } from "./facet-store.js";
+export { loadFacetFiles, type FacetFile, type FacetLibraryFiles, type UnreadableFacetFile } from "./facet-store.js";
 export {
   LEGION_TEAMS_DIRECTORY,
   loadProfileReferences,
@@ -147,6 +147,7 @@ export {
   TRASH_DIRECTORY_NAME,
   unbindSession,
   type FacetDetail,
+  type FacetLibrary,
   type FacetSummary,
   type ProfileBodyView,
   type ProfileDeletion,

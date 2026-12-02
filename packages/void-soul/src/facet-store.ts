@@ -151,7 +151,7 @@ export async function loadSavedFacetView(dataDir: string, record: SoulRecord, ap
 }
 
 async function loadFacetCards(dataDir: string): Promise<Map<string, FacetCard>> {
-  const files = await loadFacetFiles(dataDir);
+  const { files } = await loadFacetFiles(dataDir);
   return new Map([...files].map(([id, entry]) => [id, entry.card]));
 }
 
@@ -163,8 +163,32 @@ export interface FacetFile {
   card: FacetCard;
 }
 
-/** 扫一遍共用模组库。id 重复在解析时已经拒绝，这里只负责把文件和 id 对上。 */
-export async function loadFacetFiles(dataDir: string): Promise<Map<string, FacetFile>> {
+/**
+ * 写坏了、读不出来的模组文件。**不当成「没有这个模组」**：混进库里的坏文件如果悄悄消失，
+ * 人只会以为自己的模组根本没放进去，而那正是最难查的一类「它明明在啊」。
+ */
+export interface UnreadableFacetFile {
+  /** 库内位置（`agents/facets/x.md`）。不写磁盘相对路径：数据根可能是 junction，那样会算出根外的路径。 */
+  file: string;
+  /** 解析器原话（「档案缺少开头的 front matter」这种），不翻译，免得两边说法不一致。 */
+  reason: string;
+}
+
+/** 扫一遍共用模组库的结果：读出来的，和读不出来的。 */
+export interface FacetLibraryFiles {
+  files: Map<string, FacetFile>;
+  unreadable: readonly UnreadableFacetFile[];
+}
+
+/**
+ * 扫一遍共用模组库。id 重复在解析时已经拒绝，这里只负责把文件和 id 对上。
+ *
+ * 坏文件**逐个隔离**：一份缺 front matter 的档案曾经把整层模组库一起带走（模组库与灵魂
+ * 档案两个视图同时报错，进入模型时角色层还静默不装），一个手写笔误不该有这种连带。
+ * 能收进「读不了」的只有解析失败与 id 重号——路径越界、链接、读盘失败仍然抛：那是安全与
+ * 环境的硬错，跳过它等于让一个被换掉的链接悄悄顶替一份模组。
+ */
+export async function loadFacetFiles(dataDir: string): Promise<FacetLibraryFiles> {
   const root = path.resolve(dataDir);
   const dir = path.resolve(root, "agents", FACET_DIRECTORY_NAME);
   // 模组库整层都可能是链接（Windows 上 junction 在 readdir 里跟普通目录看不出区别），
@@ -173,15 +197,23 @@ export async function loadFacetFiles(dataDir: string): Promise<Map<string, Facet
   const entries = await readdir(safeDir).catch(() => []);
   const cards = new Map<string, FacetCard>();
   const files = new Map<string, FacetFile>();
+  const unreadable: UnreadableFacetFile[] = [];
   for (const name of entries) {
     if (!name.endsWith(".md")) continue;
     const file = await assertRealPathInsideRoots(path.join(safeDir, name), { roots: [root] });
     const raw = await readUtf8TextFile(file, `模组文件 ${name}`);
-    const card = parseFacetCard(raw, cards);
-    cards.set(card.id, card);
-    files.set(card.id, { id: card.id, file, raw, card });
+    try {
+      const card = parseFacetCard(raw, cards);
+      cards.set(card.id, card);
+      files.set(card.id, { id: card.id, file, raw, card });
+    } catch (error) {
+      if (!(error instanceof SoulProfileError)) throw error;
+      // 报**库内位置**而不是磁盘相对路径：数据根本身可能是 junction（桌面档案就把它指到 web），
+      // 那样算出来的相对路径会带着 `..\web\` 跑出根外，人照着找不到文件。
+      unreadable.push({ file: path.join("agents", FACET_DIRECTORY_NAME, name), reason: error.message });
+    }
   }
-  return files;
+  return { files, unreadable };
 }
 
 /** 只原子替换 state.json。调用方传入的底线正文只用于校验，不写回。 */
