@@ -129,7 +129,12 @@ describe("ExternalSourceRepository", () => {
     const repo = new ExternalSourceRepository({ dataDir });
     await expect(repo.mutate((current) => current)).rejects.toThrow(/还没配置/);
     await repo.save(document());
-    const next = await repo.mutate((current) => recordExternalSourceOutcome(current, { outcome: "observed" }));
+    // 账本按 UTC 日记账：这里必须给时钟，漏掉就按真实时间记账，断言的那一天永远是空的。
+    const next = await repo.mutate((current) => recordExternalSourceOutcome(
+      current,
+      { outcome: "observed" },
+      new Date("2026-11-06T01:00:00Z"),
+    ));
     expect(next.runtime.counts["2026-11-06"]?.observed).toBe(1);
     expect((await repo.load())?.runtime.counts["2026-11-06"]?.observed).toBe(1);
   });

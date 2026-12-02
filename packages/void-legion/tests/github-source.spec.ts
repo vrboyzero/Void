@@ -9,6 +9,7 @@ import {
   pollGitHubNotifications,
   type GitHubContext,
   type GitHubNotification,
+  type GitHubPollDeps,
   type GitHubTicket,
 } from "../src/github-source.js";
 
@@ -82,16 +83,29 @@ function gateway(input: {
 
 const emptyReport = { processed: 0, observed: 0, dispatched: 0, filtered: 0, dropped: 0 };
 
+/**
+ * 固定时钟。账本按 **UTC 日** 记账（`recordExternalSourceOutcome` 的 `dayOf`），断言又非要按下
+ * 那一天取数——用真实时钟的话，这组用例从 2026-11-07 起就会永久失败（2026-12-03 实测到的
+ * 4 个红：`counts["2026-11-06"]` 全是 undefined）。所以时钟在这里钉死，日期只写一遍。
+ */
+const NOW = new Date("2026-11-06T06:00:00Z");
+const DAY = NOW.toISOString().slice(0, 10);
+
+/** 统一从这一处注入时钟，省得 13 个用例各记一遍、漏一个就再埋一颗日期炸弹。 */
+function poll(document: ExternalSourceDocument, deps: GitHubPollDeps) {
+  return pollGitHubNotifications(document, { now: NOW, ...deps });
+}
+
 describe("GitHub 通知轮询", () => {
   it("observe：mention + allowed 只记账，不派活", async () => {
     let dispatched = 0;
-    const result = await pollGitHubNotifications(doc({ mode: "observe" }), {
+    const result = await poll(doc({ mode: "observe" }), {
       gateway: gateway({}),
       dispatch: async () => { dispatched += 1; return { runId: "run-1" }; },
     });
     expect(result.report).toEqual({ ...emptyReport, processed: 1, observed: 1 });
     expect(dispatched).toBe(0);
-    expect(result.document.runtime.counts["2026-11-06"]).toMatchObject({ observed: 1, dispatched: 0 });
+    expect(result.document.runtime.counts[DAY]).toMatchObject({ observed: 1, dispatched: 0 });
     expect(result.document.runtime.entries.at(-1)).toMatchObject({
       outcome: "observed",
       channel: "owner/name#1",
@@ -101,7 +115,7 @@ describe("GitHub 通知轮询", () => {
 
   it("live：allowed 的 mention 派活并记 runId", async () => {
     const tickets: GitHubTicket[] = [];
-    const result = await pollGitHubNotifications(doc({ mode: "live" }), {
+    const result = await poll(doc({ mode: "live" }), {
       gateway: gateway({}),
       dispatch: async (ticket) => { tickets.push(ticket); return { runId: "run-42" }; },
     });
@@ -112,7 +126,7 @@ describe("GitHub 通知轮询", () => {
 
   it("发起人不在 allowed 时 filtered，绝不派活", async () => {
     let dispatched = 0;
-    const result = await pollGitHubNotifications(doc({ mode: "live" }), {
+    const result = await poll(doc({ mode: "live" }), {
       gateway: gateway({ context: context({ requester: "bob" }) }),
       dispatch: async () => { dispatched += 1; return { runId: "run-x" }; },
     });
@@ -121,7 +135,7 @@ describe("GitHub 通知轮询", () => {
   });
 
   it("bot 不在 bots 名单时 dropped，不占观察/派发计数", async () => {
-    const result = await pollGitHubNotifications(doc({ mode: "live" }), {
+    const result = await poll(doc({ mode: "live" }), {
       gateway: gateway({ context: context({ requester: "dependabot[bot]" }) }),
       dispatch: async () => ({ runId: "run-x" }),
     });
@@ -134,7 +148,7 @@ describe("GitHub 通知轮询", () => {
 
   it("bot 在 bots 名单里可以成为候选", async () => {
     const document = doc({ mode: "live", config: { bots: ["dependabot[bot]"] } });
-    const result = await pollGitHubNotifications(document, {
+    const result = await poll(document, {
       gateway: gateway({ context: context({ requester: "dependabot[bot]" }) }),
       dispatch: async () => ({ runId: "run-bot" }),
     });
@@ -143,7 +157,7 @@ describe("GitHub 通知轮询", () => {
 
   it("admission.reject 拦下对应类型", async () => {
     const document = doc({ mode: "live", config: { admission: { issues: "reject" } } });
-    const result = await pollGitHubNotifications(document, {
+    const result = await poll(document, {
       gateway: gateway({}),
       dispatch: async () => ({ runId: "run-x" }),
     });
@@ -152,7 +166,7 @@ describe("GitHub 通知轮询", () => {
 
   it("receive.issues 放大后，没有 @ 也能接", async () => {
     const document = doc({ mode: "live", config: { receive: { issues: true } } });
-    const result = await pollGitHubNotifications(document, {
+    const result = await poll(document, {
       gateway: gateway({ context: context({ body: "一个新 issue", comments: [] }) }),
       dispatch: async () => ({ runId: "run-broad" }),
     });
@@ -160,7 +174,7 @@ describe("GitHub 通知轮询", () => {
   });
 
   it("没有 @ 且未放大 receive 时 filtered", async () => {
-    const result = await pollGitHubNotifications(doc({ mode: "live" }), {
+    const result = await poll(doc({ mode: "live" }), {
       gateway: gateway({ context: context({ body: "普通评论", comments: [] }) }),
       dispatch: async () => ({ runId: "run-x" }),
     });
@@ -169,21 +183,21 @@ describe("GitHub 通知轮询", () => {
 
   it("同一通知同一评论只处理一次", async () => {
     let calls = 0;
-    const first = await pollGitHubNotifications(doc({ mode: "observe" }), {
+    const first = await poll(doc({ mode: "observe" }), {
       gateway: gateway({}),
       dispatch: async () => { calls += 1; return { runId: "run-1" }; },
     });
-    const second = await pollGitHubNotifications(first.document, {
+    const second = await poll(first.document, {
       gateway: gateway({}),
       dispatch: async () => { calls += 1; return { runId: "run-2" }; },
     });
     expect(calls).toBe(0);
-    expect(second.document.runtime.counts["2026-11-06"]).toMatchObject({ observed: 1 });
+    expect(second.document.runtime.counts[DAY]).toMatchObject({ observed: 1 });
     expect(second.document.runtime.entries).toHaveLength(1);
   });
 
   it("读上下文失败记 filtered，不抛整轮", async () => {
-    const result = await pollGitHubNotifications(doc({ mode: "live" }), {
+    const result = await poll(doc({ mode: "live" }), {
       gateway: gateway({ context: new Error("timeout") }),
       dispatch: async () => ({ runId: "run-x" }),
     });
@@ -198,17 +212,17 @@ describe("GitHub 通知轮询", () => {
       id: `n-${index}`,
       updatedAt: `2026-11-06T01:00:${String(index).padStart(2, "0")}Z`,
     }));
-    const result = await pollGitHubNotifications(doc({ mode: "observe" }), {
+    const result = await poll(doc({ mode: "observe" }), {
       gateway: gateway({ notifications }),
       dispatch: async () => ({ runId: "run-x" }),
     });
     expect(result.report.processed).toBe(10);
     expect(result.report.dropped).toBe(2);
-    expect(result.document.runtime.counts["2026-11-06"]).toMatchObject({ observed: 10, dropped: 2 });
+    expect(result.document.runtime.counts[DAY]).toMatchObject({ observed: 10, dropped: 2 });
   });
 
   it("别的仓库的通知直接忽略，不进账本", async () => {
-    const result = await pollGitHubNotifications(doc({ mode: "live" }), {
+    const result = await poll(doc({ mode: "live" }), {
       gateway: gateway({ notifications: [notification({ repository: { fullName: "other/repo" } })] }),
       dispatch: async () => ({ runId: "run-x" }),
     });
