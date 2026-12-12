@@ -16,3 +16,9 @@ vite.config.ts.timestamp-*.mjs
 # dsh 基座与参考项目（外部、只读，不属于 Void 仓库）
 deepseek-harness-master/
 参考项目/
+
+# 生成器按版本缓存的宿主类型（gen:primitives 离线复用，不落库）
+.cache/
+
+# 本机测试凭据：含真实 API key，只在本机用，绝不入库
+docs/*APIkey*.txt
