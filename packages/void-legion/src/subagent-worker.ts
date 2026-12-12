@@ -10,11 +10,11 @@ import type { LaneWorker, LaneWorkerInput } from "./service.js";
  * （一次性 one-shot 子代理），替代可注入回调的缺省 no-op。
  *
  * 依赖 dsh 的 subagents seam（`@deepseek-ai/dsh-subagent`）：
- * - 0.2.1+：`ctx.subagents.startActivation({provider,label,request,signal,delivery})`
+ * - 当前宿主：`ctx.subagents.startActivation({provider,label,parent,prompt,signal,delivery})`
  *   返回 `SubagentActivation`（`childId` / `result` / `dispose`）；
  * - 0.2.0 及以前：`ctx.subagents.start(name, request)` 返回 `SubagentRun`（`id` / `result` / `dispose`）。
  * 版本差异与 dispatch 的收口在 `subagent-compat.ts`；本文件只消费统一句柄。
- * - `request.parent` 必须是发起派活的 Agent（在 launch_legion 工具里来自 `exec.agent`）；
+ * - `parent` 必须是发起派活的 live Agent（在 launch_legion 工具里来自 `exec.agent`）；
  * - `SubagentResult` 的 `stopReason !== 'completed'` 即失败，`dispose` 必须 finally 调用。
  */
 export interface SubagentWorkerOptions {

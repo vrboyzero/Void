@@ -5,6 +5,7 @@ import { assertTeamDispatch } from "./authority.js";
 import { teamMetadataOf } from "./contracts.js";
 import { taskPreviewOf } from "./dispatch-source.js";
 import { loadMemberPersonas, personaOf } from "./member-identity.js";
+import { TASK_MODEL_ROUTE_SCHEMA } from "./model-routing.js";
 import { parseTaskPlan } from "./planner.js";
 import { resolveDispatchRoster } from "./run-coordinator.js";
 import type { VoidTeam } from "./service.js";
@@ -37,7 +38,7 @@ export function apply(ctx: Context): void {
       plan: {
         type: "string",
         description:
-          'Optional manual task plan as JSON: {"goal":"...","tasks":[{"laneId":"...","title":"...","brief":"...","dependsOn":["..."],"stage":1,"modelRef":"provider/model"}]}. The host parses and validates it; an invalid plan is rejected before anything is dispatched.',
+          'Optional manual task plan as JSON: {"goal":"...","tasks":[{"laneId":"...","title":"...","brief":"...","dependsOn":["..."],"stage":1,"modelRef":"provider/model"}]}. Omit modelRef to use the lane or Agent profile preference. Explicit routes require DSH delegation authorization.',
       },
     },
     output: {
@@ -64,6 +65,7 @@ export function apply(ctx: Context): void {
                 laneId: { type: "string", required: true },
                 agentId: { type: "string" },
                 modelRef: { type: "string" },
+                modelRoute: TASK_MODEL_ROUTE_SCHEMA,
                 status: { type: "string", required: true },
               },
             },
@@ -123,8 +125,18 @@ export function apply(ctx: Context): void {
           lanes: roster.map((member) => member.laneId),
         };
 
+        // 身份表只在 live 的 authorize 中填充。观察复用同一预检且不调用执行体。
+        let personas: ReadonlyMap<string, string> = new Map<string, string>();
+        const worker = createScheduledWorker(ctx, parent, {
+          persona: (context) => personaOf(personas, context.laneId),
+          bindChildSession: async (sessionId, agentId) => {
+            if (authority.bindChildSession === undefined) throw new Error("子代理缺少会话绑定服务，拒绝首轮执行");
+            await authority.bindChildSession(sessionId, agentId);
+          },
+        });
         if (source.mode === "observe") {
           const schedule = observed.schedule ?? "parallel";
+          const routes = await worker.prepareModelRoutes(roster, parsed, exec.signal);
           try {
             await team.recordDispatchSource({
               ...ledgerBase,
@@ -142,26 +154,19 @@ export function apply(ctx: Context): void {
             status: "observed",
             schedule,
             conclusion: `观察中：本来会派 ${roster.length} 个任务，没有建 run、没有启动子代理`,
-            tasks: roster.map((member) => ({
-              laneId: member.laneId,
-              ...(member.agentId === undefined ? {} : { agentId: member.agentId }),
-              ...(member.modelRef === undefined ? {} : { modelRef: member.modelRef }),
-              status: "pending",
-            })),
+            tasks: roster.map((member) => {
+              const modelRoute = routes.get(member.laneId);
+              return {
+                laneId: member.laneId,
+                ...(member.agentId === undefined ? {} : { agentId: member.agentId }),
+                ...(member.modelRef === undefined ? {} : { modelRef: member.modelRef }),
+                ...(modelRoute === undefined ? {} : { modelRoute }),
+                status: "pending",
+              };
+            }),
           };
         }
 
-        // 逐成员身份表：在 authorize 里（任何 lane 启动之前）填满，之后只读。
-        let personas: ReadonlyMap<string, string> = new Map<string, string>();
-        const worker = createScheduledWorker(ctx, parent, {
-          // 逐子代理身份：取的是每个 lane 成员**自己的**档案，不是派活会话的身份。
-          // 表在下面的 authorize 里、任何 lane 启动之前填满；查不到就抛，不静默无名分。
-          persona: (context) => personaOf(personas, context.laneId),
-          bindChildSession: async (sessionId, agentId) => {
-            if (authority.bindChildSession === undefined) throw new Error("子代理缺少会话绑定服务，拒绝首轮执行");
-            await authority.bindChildSession(sessionId, agentId);
-          },
-        });
         const record = await team.dispatch(teamId, {
           task,
           initiatedBy: actor.id,
@@ -207,6 +212,7 @@ export function apply(ctx: Context): void {
             laneId: item.laneId,
             ...(item.agentId === undefined ? {} : { agentId: item.agentId }),
             ...(item.modelRef === undefined ? {} : { modelRef: item.modelRef }),
+            ...(item.modelRoute === undefined ? {} : { modelRoute: item.modelRoute }),
             status: item.status,
           })),
         };

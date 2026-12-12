@@ -394,5 +394,10 @@ describe("产出与摘要", () => {
   it("序列化出来的就是 parse 能吃回去的", () => {
     const created = record([member("lane_a", { agentId: "xiaobei", modelRef: "fast" })]);
     expect(parseRunRecord(serializeRunRecord(created), "x")).toMatchObject({ runId: created.runId, tasks: [{ modelRef: "fast" }] });
+    const task = created.tasks[0]!;
+    task.modelRoute = { provider: "p", model: "namespaced/fast", source: "profile" };
+    expect(parseRunRecord(serializeRunRecord(created), "x").tasks[0]?.modelRoute).toStrictEqual(task.modelRoute);
+    const bad = { ...created, tasks: [{ ...task, modelRoute: { ...task.modelRoute, reasoningEffort: 2 } }] };
+    expect(() => parseRunRecord(JSON.stringify(bad), "x")).toThrow(/冻结模型路由无效/);
   });
 });

@@ -18,6 +18,7 @@ import { open, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { writeFileAtomic } from "./atomic-file.js";
 import { assertLaneId, DEFAULT_MAX_CONCURRENT_TASKS } from "./contracts.js";
+import { isTaskModelRoute, type TaskModelRoute } from "./model-routing.js";
 import type { AcceptanceMode, DelegationTeamMember, TeamSchedule } from "./team.js";
 
 /**
@@ -172,6 +173,7 @@ export interface RunTaskRecord {
   stage?: number;
   /** 逐任务模型路由（§15.3「不同模型路由实收」）。 */
   modelRef?: string;
+  modelRoute?: TaskModelRoute;
   status: RunTaskStatus;
   dependsOn: string[];
   attempts: number;
@@ -295,6 +297,7 @@ export interface CreateRunInput {
   task?: string | undefined;
   schedule: TeamSchedule;
   roster: readonly DelegationTeamMember[];
+  modelRoutes?: ReadonlyMap<string, TaskModelRoute>;
   memberLimit: number;
   maxConcurrentTasks?: number | undefined;
   acceptance?: AcceptanceMode;
@@ -319,15 +322,19 @@ export function createRunRecord(input: CreateRunInput): RunRecord {
     frozenRoster: input.roster.map((member) => structuredClone(member)),
     memberLimit: input.memberLimit,
     maxConcurrentTasks: input.maxConcurrentTasks ?? DEFAULT_MAX_CONCURRENT_TASKS,
-    tasks: input.roster.map((member) => ({
-      laneId: member.laneId,
-      ...(member.agentId === undefined ? {} : { agentId: member.agentId }),
-      ...(member.stage === undefined ? {} : { stage: member.stage }),
-      ...(member.modelRef === undefined ? {} : { modelRef: member.modelRef }),
-      status: "pending" as RunTaskStatus,
-      dependsOn: [...(member.dependsOn ?? [])],
-      attempts: 1,
-    })),
+    tasks: input.roster.map((member) => {
+      const modelRoute = input.modelRoutes?.get(member.laneId);
+      return {
+        laneId: member.laneId,
+        ...(member.agentId === undefined ? {} : { agentId: member.agentId }),
+        ...(member.stage === undefined ? {} : { stage: member.stage }),
+        ...(member.modelRef === undefined ? {} : { modelRef: member.modelRef }),
+        ...(modelRoute === undefined ? {} : { modelRoute: { ...modelRoute } }),
+        status: "pending",
+        dependsOn: [...(member.dependsOn ?? [])],
+        attempts: 1,
+      };
+    }),
     events: [{ at, kind: "run_started", detail: `${input.roster.length} 个任务，调度 ${input.schedule}` }],
   };
 }
@@ -385,6 +392,9 @@ function parseTask(raw: unknown, runId: string): RunTaskRecord {
   const status = value.status;
   if (typeof status !== "string" || !isRunTaskStatus(status)) {
     throw new LegionRunSchemaError(`运行记录损坏: ${runId}（任务 ${value.laneId} 的状态不认识: ${String(status)}）`);
+  }
+  if (value.modelRoute !== undefined && !isTaskModelRoute(value.modelRoute)) {
+    throw new LegionRunSchemaError(`运行记录损坏: ${runId}（任务 ${value.laneId} 的冻结模型路由无效）`);
   }
   return value as unknown as RunTaskRecord;
 }

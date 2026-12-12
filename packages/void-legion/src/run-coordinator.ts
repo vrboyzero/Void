@@ -214,6 +214,7 @@ export class RunCoordinator {
 
     // 权限快照：一个任务都不派之前先过门禁。
     if (request.authorize !== undefined) await request.authorize(roster);
+    const modelRoutes = await request.worker.prepareModelRoutes?.(roster, request.plan, request.signal);
 
     const at = this.now();
     const runId = await this.allocateRunId(teamId, at);
@@ -227,6 +228,7 @@ export class RunCoordinator {
         task: request.task,
         schedule,
         roster,
+        ...(modelRoutes === undefined ? {} : { modelRoutes }),
         memberLimit,
         maxConcurrentTasks: request.maxConcurrentTasks ?? request.team.maxConcurrentTasks,
         acceptance: request.acceptance ?? request.team.acceptance ?? "human",

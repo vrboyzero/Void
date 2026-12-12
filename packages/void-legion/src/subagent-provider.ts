@@ -1,9 +1,13 @@
+import { randomUUID } from "node:crypto";
 import type { Context } from "@deepseek-ai/cordis";
 import type { Agent } from "@deepseek-ai/dsh-agent";
 import type { ContentBlock } from "@deepseek-ai/dsh-llm";
 import type { SubagentProvider, SubagentResult } from "@deepseek-ai/dsh-subagent";
+import { assertTaskModelAuthorized, freezeTaskModelRoutes, validateTaskModelRoute } from "./model-routing.js";
+import type { TaskPlan } from "./planner.js";
 import { ScheduleCancelledError, type ScheduleWorker, type TaskRunContext } from "./scheduler.js";
 import {
+  activationMaxDepth,
   SubagentDispatchError,
   startSubagent,
   usesActivationApi,
@@ -19,7 +23,7 @@ import type { DelegationTeamMember } from "./team.js";
  * 这一层只干四件事，每件都对应文档里一条不让步的要求：
  * 1. **逐 lane 的说明书**——不再给所有人发同一段 `task`（§15.2 派活纪律）。每个
  *    lane 拿到的是自己的 `scopeSummary`、自己的上游产出、自己的工作区归属。
- * 2. **逐任务模型路由**——`modelRef` 走 `agentOptions` 落到子代理上（§15.3）。
+ * 2. **逐任务模型路由**——建 run 前冻结，启动前复查，再传给子代理的 `agentOptions`。
  * 3. **能力预检**——provider 声明不支持的能力，**在派出去之前就拒绝**，不静默降级
  *    （dsh 服务自己也会校验，但那时错误已经发生在半路）。
  * 4. **取消真的传到子代理**——调度器的逐任务 signal 直接交给派活 API，并且
@@ -176,6 +180,8 @@ export interface DispatchRequirements {
   structured?: boolean | undefined;
   /** 需要逐子代理身份注入。 */
   persona?: string | undefined;
+  /** 本次 activation 会带深度上限；provider 必须声明 `depthLimit`，否则宿主在 start 时拒绝。 */
+  maxDepth?: number | undefined;
 }
 
 /**
@@ -183,11 +189,7 @@ export interface DispatchRequirements {
  *
  * 宁可在这里失败，也不要在子代理跑到一半才发现模型路由没生效。
  *
- * 模型路由那一档**只在 provider 显式声明 `agentOptions: false` 时才拒**：目标契约
- * （alpha.2）用这个 flag 声明支持，而本机 rc.6 的 `SubagentCapabilities` 根本没有
- * 这个字段（`SubagentStartRequest.agentOptions` 却存在且被 spawn provider 真正读取，
- * 见其 `index.js` 的 `request.agentOptions?.provider ?? parent.options.provider`）。
- * 字段缺失＝没声明不支持，不能当成不支持。
+ * 旧版 rc.6 的 spawn 会读取 `agentOptions`，但能力表早于此字段。新版要求明确声明支持。
  *
  * @param mode - `legacy` 表示旧宿主（0.2.0 及以前，persona 走 request.persona）；
  *   `activation` 表示 0.2.1+（没有 persona 能力，身份文本由调用方并入提示词）。
@@ -201,7 +203,7 @@ export function assertProviderSupports(
     agentOptions?: boolean;
     persona?: boolean;
   };
-  const supportsAgentOptions = capabilities.agentOptions !== false;
+  const supportsAgentOptions = mode === "activation" ? capabilities.agentOptions === true : capabilities.agentOptions !== false;
   if (requirements.modelRef !== undefined && !supportsAgentOptions) {
     throw new SubagentDispatchError(
       `子代理 provider "${provider.name}" 不支持逐任务模型路由，拒绝按 ${requirements.modelRef} 派活（不会退回默认模型）`,
@@ -209,6 +211,13 @@ export function assertProviderSupports(
   }
   if (requirements.structured === true && !capabilities.outputSchema) {
     throw new SubagentDispatchError(`子代理 provider "${provider.name}" 不支持结构化产出，拒绝派活`);
+  }
+  // 宿主声明：`maxDepth` 需要 `depthLimit` 能力，否则在 startActivation 时抛
+  // `UNSUPPORTED_CAPABILITY`。那已经发生在派活半路，所以在这里先拒。
+  if (requirements.maxDepth !== undefined && capabilities.depthLimit !== true) {
+    throw new SubagentDispatchError(
+      `子代理 provider "${provider.name}" 不支持深度上限，拒绝按宿主深度设置派活（不会去掉上限硬派）`,
+    );
   }
   // 0.2.1+ 删掉了逐子代理 persona：身份文本改由提示词承载，不再作为能力门槛。
   if (mode === "legacy" && requirements.persona !== undefined && !capabilities.persona) {
@@ -252,6 +261,7 @@ async function startWithBoundIdentity(
   ctx: Context,
   parent: Agent,
   member: DelegationTeamMember,
+  childId: string | undefined,
   signal: AbortSignal,
   bind: (sessionId: string, agentId: string) => Promise<void>,
   start: () => Promise<StartedSubagent>,
@@ -268,15 +278,19 @@ async function startWithBoundIdentity(
     const ready = new Promise<void>((resolve, reject) => { allowStep = resolve; refuseStep = reject; });
     void ready.catch(() => undefined);
     const stopGate = ctx.on("agent/pre-step", async ({ agent }, next) => {
-      if (agent.session.header.parentSession === parent.id && agent.session.header.origin === "subagent") {
+      if (childId !== undefined ? agent.id === childId
+        : agent.session.header.parentSession === parent.id && agent.session.header.origin === "subagent") {
         await ready;
       }
       return next();
     });
     try {
       const run = await start();
+      void run.result.catch(() => undefined);
       try {
+        signal.throwIfAborted();
         await bind(String(run.id), member.agentId);
+        signal.throwIfAborted();
         allowStep();
         return run;
       } catch (error) {
@@ -305,48 +319,76 @@ export function createScheduledWorker(
   ctx: Context,
   parent: Agent,
   options: ScheduledWorkerOptions = {},
-): ScheduleWorker {
+) {
   const providerName = options.provider ?? "spawn";
-  return async (context: TaskRunContext): Promise<unknown> => {
-    const brief = laneBriefFromContext(context);
+  function backend() {
     const subagents = subagentHost(ctx);
-    // 0.2.1+ 用 startActivation；旧宿主（0.2.0 及以前）仍走 start。见 subagent-compat.ts。
-    const activationApi = usesActivationApi(subagents);
     const provider = subagents.getProvider(providerName);
     if (provider === undefined) {
       throw new SubagentDispatchError(`没有这个子代理 provider: ${providerName}`);
     }
+    return { subagents, provider, activationApi: usesActivationApi(subagents) };
+  }
+
+  const worker: ScheduleWorker = async (context) => {
+    const brief = laneBriefFromContext(context);
+    const { modelRoute } = context;
+    const { subagents, provider, activationApi } = backend();
     const persona = options.persona?.(context);
+    const maxDepth = activationMaxDepth(subagents as unknown as SubagentRuntime);
     assertProviderSupports(
       provider,
-      { modelRef: brief.modelRef, persona },
+      {
+        modelRef: modelRoute === undefined ? brief.modelRef : `${modelRoute.provider}/${modelRoute.model}`,
+        persona,
+        ...(maxDepth === undefined ? {} : { maxDepth }),
+      },
       activationApi ? "activation" : "legacy",
     );
 
-    const agentOptions = brief.modelRef === undefined ? undefined : parseModelRef(brief.modelRef);
-    options.onDispatch?.({
-      laneId: brief.laneId,
-      provider: providerName,
-      ...(brief.modelRef === undefined ? {} : { modelRef: brief.modelRef }),
-    });
-
+    const agentOptions = modelRoute !== undefined
+      ? { provider: modelRoute.provider, model: modelRoute.model, reasoningEffort: modelRoute.reasoningEffort }
+      : brief.modelRef === undefined ? undefined : parseModelRef(brief.modelRef);
     const buildPrompt = options.buildPrompt ?? ((item: TaskRunContext) => renderLanePrompt(laneBriefFromContext(item)));
     const basePrompt = buildPrompt(context);
     // 0.2.1+ 删掉了 request.persona：身份说明并入提示词（见 subagent-compat.ts 的降级说明）。
     const prompt = activationApi && persona !== undefined ? withPersonaInstructions(basePrompt, persona) : basePrompt;
-    const start = (): Promise<StartedSubagent> => startSubagent(subagents as unknown as SubagentRuntime, {
-      provider: providerName,
-      label: brief.member.identityLabel ?? brief.laneId,
-      parent,
-      prompt,
-      signal: context.signal,
-      ...(agentOptions === undefined ? {} : { agentOptions }),
-      ...(!activationApi && persona !== undefined ? { persona } : {}),
-      ...(context.cwd === undefined ? {} : { cwd: context.cwd }),
-    });
+    const childId = options.bindChildSession !== undefined && activationApi
+      && "prepareContinuable" in provider && typeof provider.prepareContinuable === "function"
+      ? randomUUID()
+      : undefined;
+    const start = async (): Promise<StartedSubagent> => {
+      let runtime = subagents;
+      if (modelRoute !== undefined) {
+        await validateTaskModelRoute(ctx, parent, brief.laneId, modelRoute, context.signal);
+        runtime = subagentHost(ctx);
+        if (runtime.getProvider(providerName) !== provider) {
+          throw new SubagentDispatchError(`子代理 provider "${providerName}" 在模型校验期间已变更`);
+        }
+        assertTaskModelAuthorized(ctx, parent, brief.laneId, modelRoute);
+      }
+      context.signal.throwIfAborted();
+      options.onDispatch?.({
+        laneId: brief.laneId,
+        provider: providerName,
+        ...(brief.modelRef === undefined ? {} : { modelRef: brief.modelRef }),
+      });
+      return startSubagent(runtime as unknown as SubagentRuntime, {
+        provider: providerName,
+        label: brief.member.identityLabel ?? brief.laneId,
+        parent,
+        prompt,
+        signal: context.signal,
+        ...(agentOptions === undefined ? {} : { agentOptions }),
+        ...(childId === undefined ? {} : { childId }),
+        ...(maxDepth === undefined ? {} : { maxDepth }),
+        ...(!activationApi && persona !== undefined ? { persona } : {}),
+        ...(context.cwd === undefined ? {} : { cwd: context.cwd }),
+      });
+    };
     const run = options.bindChildSession === undefined
       ? await start()
-      : await startWithBoundIdentity(ctx, parent, brief.member, context.signal, options.bindChildSession, start);
+      : await startWithBoundIdentity(ctx, parent, brief.member, childId, context.signal, options.bindChildSession, start);
     // 子会话 id 由调度器转交宿主（逐任务的 `reportChildSession`），
     // 不在 worker 构造时固定——同一个 worker 会被不同 run 复用。
     context.reportChildSession?.(String(run.id));
@@ -371,4 +413,19 @@ export function createScheduledWorker(
       await run.dispose();
     }
   };
+  return Object.assign(worker, {
+    async prepareModelRoutes(roster: readonly DelegationTeamMember[], plan?: TaskPlan, signal?: AbortSignal) {
+      const routes = await freezeTaskModelRoutes(ctx, parent, roster, plan, signal);
+      const { subagents, provider, activationApi } = backend();
+      // 深度上限与模型路由无关：provider 不支持时每个 lane 都会在 start 被拒，
+      // 所以哪怕一条路由都没有，也要在建 run 之前把这一项查掉。
+      const maxDepth = activationMaxDepth(subagents as unknown as SubagentRuntime);
+      const first = routes.values().next().value;
+      assertProviderSupports(provider, {
+        ...(first === undefined ? {} : { modelRef: `${first.provider}/${first.model}` }),
+        ...(maxDepth === undefined ? {} : { maxDepth }),
+      }, activationApi ? "activation" : "legacy");
+      return routes;
+    },
+  });
 }

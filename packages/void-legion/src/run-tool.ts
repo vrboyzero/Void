@@ -2,6 +2,7 @@ import type { Context } from "@deepseek-ai/cordis";
 import { defineTool, type JsonValue } from "@deepseek-ai/dsh-tools";
 import type { AuthoritySource } from "@void/void-soul";
 import { assertTeamDispatch } from "./authority.js";
+import { TASK_MODEL_ROUTE_SCHEMA } from "./model-routing.js";
 import { acceptanceDeadline, acceptanceOverdue, type RunRecord } from "./run-store.js";
 import type { VoidTeam } from "./service.js";
 
@@ -43,6 +44,7 @@ function renderRun(record: RunRecord) {
       laneId: task.laneId,
       ...(task.agentId === undefined ? {} : { agentId: task.agentId }),
       ...(task.modelRef === undefined ? {} : { modelRef: task.modelRef }),
+      ...(task.modelRoute === undefined ? {} : { modelRoute: task.modelRoute }),
       status: task.status,
       dependsOn: [...task.dependsOn],
       attempts: task.attempts,
@@ -113,6 +115,7 @@ const RUN_OUTPUT_SCHEMA = {
           laneId: { type: "string", required: true },
           agentId: { type: "string" },
           modelRef: { type: "string" },
+          modelRoute: TASK_MODEL_ROUTE_SCHEMA,
           status: { type: "string", required: true },
           dependsOn: { type: "array", required: true, items: { type: "string" } },
           attempts: { type: "integer", required: true },

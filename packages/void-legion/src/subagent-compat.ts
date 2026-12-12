@@ -1,8 +1,8 @@
 /**
- * 子代理 API 兼容层：宿主 0.2.0 及以前 vs 0.2.1+（0.2.2 同形）。
+ * 子代理 API 兼容层：旧 start、早期嵌套 activation 与当前扁平 activation。
  *
  * 0.2.1 把 `ctx.subagents.start(name, request)` 换成了
- * `ctx.subagents.startActivation({ provider, label, request, signal, delivery })`：
+ * `ctx.subagents.startActivation({ provider, label, parent, prompt, signal, delivery })`：
  * - 返回对象由 `{ id, result, dispose }` 变成 `{ childId, result, dispose }`；
  * - `request.persona` / `request.toolFilter` 被删除，逐子代理身份/工具面改为先做
  *   Agent Preset，再用 `agentPreset` 指定；
@@ -35,10 +35,11 @@ export class SubagentDispatchError extends Error {
   }
 }
 
-/** 逐任务模型路由：新旧宿主都读 `AgentOptions` 的前两个字段。 */
+/** 逐任务模型路由。显式 undefined 清除父会话的推理等级。 */
 export interface SubagentModelOptions {
   readonly provider?: string;
   readonly model?: string;
+  readonly reasoningEffort?: string | undefined;
 }
 
 /** 一次派活需要的输入。 */
@@ -59,6 +60,10 @@ export interface StartSubagentOptions {
   readonly persona?: string;
   /** 新宿主上换子代理组合 preset 的入口。 */
   readonly agentPreset?: string;
+  /** 本地 activation 预留的子会话 id，用于仅保护本次绑定。 */
+  readonly childId?: string;
+  /** 本次 activation 要传给宿主的深度上限；省略时读宿主当前设置（旧宿主不传）。 */
+  readonly maxDepth?: number;
   /** 独立检出的绝对路径（B6）；宿主用它当子代理的 cwd。 */
   readonly cwd?: string;
 }
@@ -67,7 +72,7 @@ export interface StartSubagentOptions {
 export interface StartedSubagent {
   /** 子会话 id；旧 API 的 `run.id`，新 API 的 `activation.childId`。 */
   readonly id: string;
-  /** 子代理终态；不会因模型/传输失败而 reject（用 stopReason 表达）。 */
+  /** 子代理终态，宿主捕获结果失败时可拒绝。 */
   readonly result: Promise<SubagentResult>;
   /** 停止并释放这次激活；必须 finally 调用。 */
   dispose(): Promise<void>;
@@ -97,24 +102,27 @@ interface LegacySubagentRuntime {
 
 // ── 新 API（0.2.1+）─────────────────────────────────────────────────────
 
-/** `startActivation` 的 request 里本模块会写的字段。 */
+/** activation 任务字段。早期宿主在 request 中读取这些字段。 */
 export interface ActivationStartRequest {
   readonly parent: Agent;
   readonly prompt: ContentBlock[];
   readonly agentOptions?: SubagentModelOptions;
   readonly agentPreset?: string;
   readonly cwd?: string;
+  readonly maxDepth?: number;
 }
 
-/** `startActivation` 的入参。 */
-export interface ActivationSpec {
+interface ActivationEnvelope {
   readonly provider: string;
   readonly label: string;
-  readonly request: ActivationStartRequest;
+  readonly childId?: string;
   readonly signal: AbortSignal;
   /** `parent` 会再给父会话投一条结算消息；`caller` 只把结果交回调用方。 */
   readonly delivery: "parent" | "caller";
 }
+
+/** 当前 `startActivation` 的入参。 */
+export interface ActivationSpec extends ActivationEnvelope, ActivationStartRequest {}
 
 /** `startActivation` 的返回。 */
 export interface ActivationHandle {
@@ -124,7 +132,9 @@ export interface ActivationHandle {
 }
 
 interface ActivationSubagentRuntime {
-  startActivation(spec: ActivationSpec): Promise<ActivationHandle>;
+  startActivation(spec: ActivationSpec | (ActivationEnvelope & { request: ActivationStartRequest })): Promise<ActivationHandle>;
+  resolveMaxDepth?(): number | undefined;
+  rootOf?: unknown;
 }
 
 /** `ctx.subagents` 在本模块用到的窄面（新旧能力的并集）。 */
@@ -153,33 +163,65 @@ export function withPersonaInstructions(prompt: ContentBlock[], persona: string)
 }
 
 /**
+ * 本次 activation 会传给宿主的深度上限。旧宿主没有这个字段，返回 undefined。
+ *
+ * 调用方先用它做能力预检，再把同一个值交给 {@link startSubagent}——两处各读一次设置，
+ * 中间被改就会「预检说没问题、派出去却拒」。
+ *
+ * @param runtime - 子代理 seam。
+ * @param requested - 调用方已经解析好的值；省略时读宿主当前设置。
+ * @returns 要传的深度上限，旧宿主或宿主不提供时为 undefined。
+ */
+export function activationMaxDepth(runtime: SubagentRuntime, requested?: number): number | undefined {
+  if (!usesActivationApi(runtime)) return undefined;
+  return requested ?? runtime.resolveMaxDepth?.();
+}
+
+/**
  * 统一派活入口：新宿主走 `startActivation`，旧宿主回退 `start`。
  *
  * @returns 统一句柄：`{ id, result, dispose }`。
  * @throws SubagentDispatchError 宿主两个 API 都没有时。
  */
 export async function startSubagent(runtime: SubagentRuntime, options: StartSubagentOptions): Promise<StartedSubagent> {
-  const { provider, label, parent, prompt, signal, agentOptions, persona, agentPreset, cwd } = options;
+  const { provider, label, parent, prompt, signal, agentOptions, persona, agentPreset, childId, maxDepth: requestedMaxDepth, cwd } = options;
   if (usesActivationApi(runtime)) {
+    const maxDepth = activationMaxDepth(runtime, requestedMaxDepth);
+    const task: ActivationStartRequest = {
+      parent,
+      prompt,
+      ...(agentOptions === undefined ? {} : { agentOptions }),
+      ...(agentPreset === undefined ? {} : { agentPreset }),
+      ...(cwd === undefined ? {} : { cwd }),
+      ...(maxDepth === undefined ? {} : { maxDepth }),
+    };
+    // 早期宿主（0.2.1-alpha.2 … 0.2.2-rc.1）在 request 里收任务字段，从 0.2.2-rc.2 起改为扁平参数；
+    // 两者以是否提供 `rootOf` 区分——`interruptByParent` 从来不是这个服务的成员，不要拿它当判据。
+    const nested = typeof runtime.rootOf !== "function";
     const activation = await runtime.startActivation({
       provider,
       label,
-      request: {
-        parent,
-        prompt,
-        ...(agentOptions === undefined ? {} : { agentOptions }),
-        ...(agentPreset === undefined ? {} : { agentPreset }),
-        ...(cwd === undefined ? {} : { cwd }),
-      },
+      ...(childId === undefined ? {} : { childId }),
+      ...(nested ? { request: task } : task),
       signal,
       // 军团自己消费并记录每个 lane 的终态（run 记录 + 通知源），
       // 再给父会话投一份结算消息只会让同一件事出现两遍。
       delivery: "caller",
     });
+
+    // signal 只管发布前；发布后由返回的句柄取消这一次激活。
+    let disposing: Promise<void> | undefined;
+    const dispose = () => {
+      signal.removeEventListener("abort", onAbort);
+      return disposing ??= Promise.resolve().then(() => activation.dispose());
+    };
+    const onAbort = () => { void dispose().catch(() => undefined); };
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) onAbort();
     return {
       id: String(activation.childId),
       result: activation.result,
-      dispose: () => activation.dispose(),
+      dispose,
     };
   }
 

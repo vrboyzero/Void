@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Context } from "@deepseek-ai/cordis";
 import type { Agent } from "@deepseek-ai/dsh-agent";
 import type { SubagentCapabilities, SubagentProvider } from "@deepseek-ai/dsh-subagent";
@@ -181,6 +181,13 @@ describe("assertProviderSupports（派出去之前就拒）", () => {
   it("没提要求就不检查", () => {
     expect(() => assertProviderSupports(provider("spawn"), {})).not.toThrow();
   });
+
+  it("宿主会带深度上限时按 depthLimit 能力拒", () => {
+    expect(() => assertProviderSupports(provider("spawn"), { maxDepth: 1 })).toThrow(/不支持深度上限/);
+    expect(() =>
+      assertProviderSupports(provider("spawn", { depthLimit: true }), { maxDepth: 1 }),
+    ).not.toThrow();
+  });
 });
 
 describe("effectiveConcurrency（三方取小）", () => {
@@ -199,6 +206,46 @@ describe("effectiveConcurrency（三方取小）", () => {
 });
 
 describe("createScheduledWorker（真实派活）", () => {
+  function depthCappedCtx(providerImpl: SubagentProvider) {
+    const startActivation = vi.fn(async () => ({
+      childId: "child-1",
+      result: Promise.resolve({ stopReason: "completed", output: [] }),
+      async dispose() {},
+    }));
+    const subagents = {
+      getProvider: (name: string) => (name === providerImpl.name ? providerImpl : undefined),
+      rootOf: (caller: unknown) => caller,
+      resolveMaxDepth: () => 1,
+      startActivation,
+    };
+    const ctx = {
+      get: (name: string) => (name === "subagents" ? subagents : undefined),
+      on: () => () => undefined,
+    } as unknown as Context;
+    return { ctx, startActivation };
+  }
+
+  it("宿主会带深度上限而 provider 不支持时，派活前就拒、零子代理", async () => {
+    const { ctx, startActivation } = depthCappedCtx(provider("spawn"));
+    await expect(createScheduledWorker(ctx, {} as Agent)(context())).rejects.toThrow(/不支持深度上限/);
+    expect(startActivation).not.toHaveBeenCalled();
+  });
+
+  it("provider 不支持深度上限时，建 run 之前就拒（不等到 lane 启动）", async () => {
+    const { ctx, startActivation } = depthCappedCtx(provider("spawn"));
+    const worker = createScheduledWorker(ctx, {} as Agent);
+    await expect(worker.prepareModelRoutes([{ laneId: "lane_a", agentId: "xiaobei" }]))
+      .rejects.toThrow(/不支持深度上限/);
+    expect(startActivation).not.toHaveBeenCalled();
+  });
+
+  it("声明 depthLimit 的 provider 照旧派活，深度上限落在 activation 上", async () => {
+    const { ctx, startActivation } = depthCappedCtx(provider("spawn", { depthLimit: true }));
+    await createScheduledWorker(ctx, {} as Agent)(context());
+    expect(startActivation).toHaveBeenCalledOnce();
+    expect(startActivation.mock.calls[0]?.[0]).toMatchObject({ maxDepth: 1 });
+  });
+
   it("把 modelRef 变成 agentOptions 落到子代理上", async () => {
     const { ctx, started } = fakeCtx({
       result: Promise.resolve({ stopReason: "completed", output: [{ type: "text", text: "done" }] }),
@@ -279,22 +326,27 @@ describe("createScheduledWorker（真实派活）", () => {
     expect(started[0].request.persona).toBe("你是小贝");
   });
 
-  it("子代理首轮必须等到自己的会话绑定落盘，失败则停止而不借父身份", async () => {
+  it("本地 activation 的首轮仅等待本次子会话绑定，同父会话的其他子代理直接进入", async () => {
     let beforeStep: ((input: unknown, next: () => Promise<{ kind: string }>) => Promise<unknown>) | undefined;
     let releaseBinding: (() => void) | undefined;
     const bindingGate = new Promise<void>((resolve) => { releaseBinding = resolve; });
     let firstStepFinished = false;
+    let reservedId: string | undefined;
     let disposed = false;
     const bindings: Array<[string, string]> = [];
     const subagents = {
-      getProvider: () => provider("spawn", { persona: true }),
-      async start() {
+      getProvider: () => ({ ...provider("spawn", {}), prepareContinuable: () => {} }),
+      rootOf: (caller: unknown) => caller,
+      async startActivation(spec: { childId: string }) {
+        reservedId = spec.childId;
+        const header = { parentSession: "parent-1", origin: "subagent" };
+        await beforeStep!({ agent: { id: "other-child", session: { header } } }, async () => ({ kind: "enter" }));
         const firstStep = beforeStep!(
-          { agent: { id: "child-1", session: { header: { parentSession: "parent-1", origin: "subagent" } } } },
+          { agent: { id: reservedId, session: { header } } },
           async () => ({ kind: "enter" }),
         ).then(() => { firstStepFinished = true; });
         return {
-          id: "child-1",
+          childId: reservedId,
           result: firstStep.then(() => ({ stopReason: "completed", output: [] })),
           async dispose() { disposed = true; },
         };
@@ -314,7 +366,8 @@ describe("createScheduledWorker（真实派活）", () => {
     });
     const work = worker(context());
     await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(bindings).toEqual([["child-1", "xiaobei"]]);
+    expect(reservedId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(bindings).toEqual([[reservedId, "xiaobei"]]);
     expect(firstStepFinished).toBe(false);
     releaseBinding?.();
     await work;
@@ -362,9 +415,11 @@ describe("createScheduledWorker（真实派活）", () => {
 
   it("已取消时按取消上报，不记成任务自己的错", async () => {
     const controller = new AbortController();
-    controller.abort();
     const { ctx } = fakeCtx({
-      result: Promise.resolve({ stopReason: "aborted", output: [] }),
+      result: Promise.resolve().then(() => {
+        controller.abort();
+        return { stopReason: "aborted", output: [] };
+      }),
       async dispose() {},
     });
     await expect(
@@ -375,14 +430,16 @@ describe("createScheduledWorker（真实派活）", () => {
   it("成功、失败、取消都 dispose 子代理", async () => {
     for (const stopReason of ["completed", "error", "aborted"]) {
       let disposed = false;
+      const controller = new AbortController();
       const { ctx } = fakeCtx({
-        result: Promise.resolve({ stopReason, output: [] }),
+        result: Promise.resolve().then(() => {
+          if (stopReason === "aborted") controller.abort();
+          return { stopReason, output: [] };
+        }),
         async dispose() {
           disposed = true;
         },
       });
-      const controller = new AbortController();
-      if (stopReason === "aborted") controller.abort();
       await createScheduledWorker(ctx, {} as Agent)(context({ signal: controller.signal })).catch(() => undefined);
       expect(disposed).toBe(true);
     }

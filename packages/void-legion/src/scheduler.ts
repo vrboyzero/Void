@@ -20,7 +20,9 @@
  * @module @void/void-legion/scheduler
  */
 import { assertMaxConcurrentTasks, DEFAULT_MAX_CONCURRENT_TASKS } from "./contracts.js";
+import type { TaskModelRoute } from "./model-routing.js";
 import { laneOrder } from "./plan-validator.js";
+import type { TaskPlan } from "./planner.js";
 import {
   isTerminalTaskStatus,
   normalizeRunOutput,
@@ -50,6 +52,8 @@ export interface TaskRunContext {
   upstream: Record<string, unknown>;
   /** 逐任务模型路由；空着表示跟随调用方默认路由。 */
   modelRef?: string;
+  /** DSH worker 在建 run 前已经验证并冻结的路由。 */
+  modelRoute?: TaskModelRoute;
   workspace: string;
   writesWorkspace: boolean;
   /** 独立检出的绝对路径（B6）；shared 成员没有这一项。 */
@@ -65,7 +69,14 @@ export interface TaskRunContext {
   reportChildSession?: (childSessionId: string) => void;
 }
 
-export type ScheduleWorker = (context: TaskRunContext) => Promise<unknown>;
+export interface ScheduleWorker {
+  (context: TaskRunContext): Promise<unknown>;
+  prepareModelRoutes?(
+    roster: readonly DelegationTeamMember[],
+    plan?: TaskPlan,
+    signal?: AbortSignal,
+  ): Promise<ReadonlyMap<string, TaskModelRoute>>;
+}
 
 export interface DispatchGateOptions {
   maxConcurrentTasks?: number | undefined;
@@ -539,6 +550,7 @@ export function startSchedule(options: ScheduleOptions): ScheduleHandle {
             member,
             upstream,
             ...(task.modelRef === undefined ? {} : { modelRef: task.modelRef }),
+            ...(task.modelRoute === undefined ? {} : { modelRoute: task.modelRoute }),
             workspace,
             writesWorkspace: writes,
             ...(tree === undefined ? {} : { cwd: tree.path, checkoutPath: tree.path }),

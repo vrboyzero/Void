@@ -1,12 +1,13 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
 import Loader from "@deepseek-ai/cordis-plugin-loader";
 import SystemPrompt from "@deepseek-ai/dsh-system-prompt";
 import ToolRuntime, { type ToolRunContext } from "@deepseek-ai/dsh-tools";
 import type { Agent } from "@deepseek-ai/dsh-agent";
+import type { SoulLibrary } from "@void/void-soul";
 import { createTeamDocument } from "../src/contracts.js";
 import * as VoidLegionService from "../src/service.js";
 import * as VoidLegionTool from "../src/tool.js";
@@ -171,6 +172,179 @@ function findFiber(ctx: Context, pluginName: string) {
 function mockExec(parent: Agent): ToolRunContext {
   return { agent: parent, signal: new AbortController().signal } as unknown as ToolRunContext;
 }
+
+async function bootModelDispatch() {
+  const ctx = await boot();
+  const team = ctx.get("voidTeam") as VoidTeam;
+  team.defineTeam({
+    ...threeLaneTeam,
+    managerAgentId: "xiaobei",
+    memberRoster: [
+      { laneId: "lane_plan", agentId: "xiaoma" },
+      { laneId: "lane_code", agentId: "xiaoma", dependsOn: ["lane_plan"] },
+    ],
+  });
+  ctx.provide("voidAuthority", authoritySource({
+    sessionId: "parent-session-1",
+    actorId: "xiaobei",
+    profiles: [
+      ["xiaobei", { id: "xiaobei", superiors: [], subordinates: ["xiaoma", "xiaohong"] }],
+      ["xiaoma", { id: "xiaoma", superiors: ["xiaobei"], subordinates: [] }],
+      ["xiaohong", { id: "xiaohong", superiors: ["xiaobei"], subordinates: [] }],
+    ],
+  }));
+  const a = { provider: "mock-a", model: "common/shared" };
+  const b = { ...a, provider: "mock-b" };
+  const low = { ...b, reasoningEffort: "off" };
+  const parentChoice = { ...a, reasoningEffort: "high" };
+  const parent = { id: "parent-session-1", model: { current: () => parentChoice } } as unknown as Agent;
+  const policies = { allowed: [a, b] as typeof a[] | undefined, default: undefined as typeof a | undefined };
+  const rows: Awaited<ReturnType<SoulLibrary["listModelPreferences"]>> = [
+    { agentId: "xiaoma", preference: { modelRevision: 1, selection: a } },
+    { agentId: "xiaohong", preference: { modelRevision: 1, selection: low } },
+  ];
+  const listModelPreferences = vi.fn(async () => rows);
+  const isModelInCatalog = vi.fn(async () => true);
+  const resolveCallConfig = vi.fn(async (choice: unknown) => choice);
+  ctx.provide("voidSoul", { listModelPreferences });
+  ctx.provide("subagentModelSelection", {
+    allowedRoutes: () => policies.allowed,
+    defaultRoute: () => policies.default,
+  });
+  ctx.provide("llm", { isModelInCatalog, resolveCallConfig });
+  const provider = { name: "spawn", capabilities: { agentOptions: true } };
+  let childCount = 0;
+  const startActivation = vi.fn(async (_spec: Record<string, unknown>) => ({
+    childId: `child-${++childCount}`,
+    result: Promise.resolve({ stopReason: "completed", output: [] }),
+    async dispose() {},
+  }));
+  ctx.provide("subagents", { getProvider: () => provider, rootOf: () => ({ id: "parent-session-1" }), startActivation });
+  const exec = mockExec(parent);
+  const launch = async (plan?: string) => await ctx.tools.get("launch_legion")!.execute({
+    teamId: threeLaneTeam.id,
+    ...(plan === undefined ? {} : { plan }),
+  }, exec) as { runId?: string; tasks: Array<{ modelRoute: unknown }> };
+  return { ctx, team, a, b, low, parentChoice, policies, listModelPreferences, isModelInCatalog, resolveCallConfig, startActivation, launch };
+}
+
+describe("launch_legion 的档案模型预检", () => {
+  it.each([false, true])("冻结计划最终成员的路由，排队后撤权=%s", async (revoke) => {
+    const f = await bootModelDispatch();
+    context = f.ctx;
+    let finish!: (result: { stopReason: string; output: never[] }) => void;
+    const first = new Promise<{ stopReason: string; output: never[] }>((resolve) => { finish = resolve; });
+    f.startActivation.mockResolvedValueOnce({ childId: "child-first", result: first, async dispose() {} });
+    const receipt = await f.launch(JSON.stringify({
+      goal: "按最终名单派发",
+      tasks: [
+        { laneId: "lane_plan", title: "计划" },
+        { laneId: "lane_code", agentId: "xiaohong", title: "实现" },
+      ],
+    }));
+    try {
+      expect(receipt.tasks.map((task) => task.modelRoute)).toStrictEqual([
+        { ...f.a, source: "profile" }, { ...f.low, source: "profile" },
+      ]);
+      await vi.waitFor(() => expect(f.startActivation).toHaveBeenCalledOnce());
+      expect(f.startActivation.mock.calls[0]?.[0].agentOptions).toStrictEqual({ ...f.a, reasoningEffort: undefined });
+      f.listModelPreferences.mockResolvedValue([]);
+      if (revoke) f.policies.allowed = [f.a];
+    } finally {
+      finish({ stopReason: "completed", output: [] });
+    }
+    const settled = await f.team.waitForRun(receipt.runId!);
+    expect(f.listModelPreferences).toHaveBeenCalledOnce();
+    expect(settled.tasks[1]?.modelRoute).toStrictEqual({ ...f.low, source: "profile" });
+    if (revoke) {
+      expect(settled.tasks[1]).toMatchObject({ status: "failed", error: expect.stringMatching(/未获宿主委派授权/) });
+      expect(f.startActivation).toHaveBeenCalledOnce();
+    } else {
+      expect(settled.tasks[1]?.status).toBe("completed");
+      expect(f.startActivation.mock.calls[1]?.[0].agentOptions).toStrictEqual(f.low);
+    }
+  });
+
+  it("observe 使用宿主默认或父会话选择并保持零 run、零启动", async () => {
+    const f = await bootModelDispatch();
+    context = f.ctx;
+    f.listModelPreferences.mockResolvedValue([
+      { agentId: "xiaoma", preference: { modelRevision: 0, selection: null } },
+    ]);
+    await f.team.setDispatchSourceMode({ mode: "observe", expectedRevision: 0 });
+    f.policies.default = f.b;
+    expect((await f.launch()).tasks[0]?.modelRoute).toStrictEqual({ ...f.b, source: "host-default" });
+    f.policies.default = undefined;
+    expect((await f.launch()).tasks[0]?.modelRoute).toStrictEqual({ ...f.parentChoice, source: "parent" });
+    expect(await f.team.listRuns()).toEqual([]);
+    expect(f.startActivation).not.toHaveBeenCalled();
+  });
+
+  it("所需档案不可读、未获授权、模型下架和等级无效均在建 run 前拒绝", async () => {
+    const f = await bootModelDispatch();
+    context = f.ctx;
+    f.listModelPreferences.mockResolvedValueOnce([{ agentId: "xiaoma", error: "unreadable" }]);
+    await expect(f.launch()).rejects.toThrow(/无法读取档案 "xiaoma" 的模型偏好/);
+    f.policies.allowed = [f.b];
+    await expect(f.launch()).rejects.toThrow(/未获宿主委派授权/);
+    f.policies.allowed = undefined;
+    f.isModelInCatalog.mockResolvedValueOnce(false);
+    await expect(f.launch()).rejects.toThrow(/不在 DSH 模型目录/);
+    f.resolveCallConfig.mockRejectedValueOnce(new Error("unsupported reasoning effort"));
+    await expect(f.launch()).rejects.toThrow(/推理等级.*不可用/);
+    f.resolveCallConfig.mockImplementationOnce(async () => { f.policies.allowed = [f.b]; });
+    await expect(f.launch()).rejects.toThrow(/未获宿主委派授权/);
+    f.policies.allowed = [f.a, { provider: "mock-a/common", model: "shared" }];
+    await expect(f.launch(JSON.stringify({
+      goal: "歧义的旧路由", tasks: [{ laneId: "lane_plan", title: "计划", modelRef: "mock-a/common/shared" }],
+    }))).rejects.toThrow(/无法唯一匹配已授权路由/);
+    expect(await f.team.listRuns()).toEqual([]);
+    expect(f.startActivation).not.toHaveBeenCalled();
+  });
+});
+
+describe("宿主默认路由只在模型选择启用时生效", () => {
+  it("关闭时残留的 defaultModel 不生效，lane 继承父会话路由", async () => {
+    const f = await bootModelDispatch();
+    context = f.ctx;
+    f.listModelPreferences.mockResolvedValue([
+      { agentId: "xiaoma", preference: { modelRevision: 0, selection: null } },
+    ]);
+    f.policies.allowed = undefined; // enabled=false：宿主不一定清掉 defaultModel
+    f.policies.default = f.b;
+    await f.team.setDispatchSourceMode({ mode: "observe", expectedRevision: 0 });
+    expect((await f.launch()).tasks[0]?.modelRoute).toStrictEqual({ ...f.parentChoice, source: "parent" });
+    f.policies.allowed = [f.a, f.b];
+    expect((await f.launch()).tasks[0]?.modelRoute).toStrictEqual({ ...f.b, source: "host-default" });
+    expect(await f.team.listRuns()).toEqual([]);
+    expect(f.startActivation).not.toHaveBeenCalled();
+  });
+
+  it("启用后撤掉默认路由，已排队的 lane 在建子代理前拒派", async () => {
+    const f = await bootModelDispatch();
+    context = f.ctx;
+    f.listModelPreferences.mockResolvedValue([
+      { agentId: "xiaoma", preference: { modelRevision: 0, selection: null } },
+    ]);
+    f.policies.allowed = [f.a, f.b];
+    f.policies.default = f.b;
+    let finish!: (result: { stopReason: string; output: never[] }) => void;
+    const first = new Promise<{ stopReason: string; output: never[] }>((resolve) => { finish = resolve; });
+    f.startActivation.mockResolvedValueOnce({ childId: "child-first", result: first, async dispose() {} });
+    const receipt = await f.launch();
+    expect(receipt.tasks.map((task) => task.modelRoute)).toStrictEqual([
+      { ...f.b, source: "host-default" }, { ...f.b, source: "host-default" },
+    ]);
+    await vi.waitFor(() => expect(f.startActivation).toHaveBeenCalledOnce());
+    f.policies.default = undefined;
+    finish({ stopReason: "completed", output: [] });
+    const settled = await f.team.waitForRun(receipt.runId!);
+    expect(settled.tasks[1]).toMatchObject({
+      status: "failed", error: expect.stringMatching(/未获宿主委派授权/),
+    });
+    expect(f.startActivation).toHaveBeenCalledOnce();
+  });
+});
 
 describe("launch_legion tool through the Loader", () => {
   it("registers launch_legion (model-visible)", async () => {
@@ -729,8 +903,8 @@ describe("launch_legion tool through the Loader", () => {
       ...threeLaneTeam,
       managerAgentId: "xiaobei",
       memberRoster: [
-        { laneId: "lane_plan", agentId: "xiaoma", role: "researcher" },
-        { laneId: "lane_code", agentId: "xiaohong", role: "coder", dependsOn: ["lane_plan"] },
+        { laneId: "lane_plan", agentId: "xiaoma", role: "researcher", modelRef: "deepseek-v4-pro" },
+        { laneId: "lane_code", agentId: "xiaohong", role: "coder", dependsOn: ["lane_plan"], modelRef: "deepseek-v4-pro" },
       ],
     });
     context.provide("voidAuthority", authoritySource({
@@ -744,10 +918,23 @@ describe("launch_legion tool through the Loader", () => {
       personas: { xiaoma: "小马：写码的底线", xiaohong: "小红：验收的底线" },
     }));
     const started: Array<{ name: string; request: Record<string, unknown> }> = [];
-    // 逐任务模型路由要 provider 明确声明 `agentOptions`，不声明就在派出去之前被拒。
     context.provide("subagents", fakeSubagents(started, { capabilities: { persona: true, agentOptions: true } }));
+    const selection = { provider: "vendor", model: "deepseek-flash", reasoningEffort: "high" };
+    const session = {};
+    const parent = { id: "parent-session-1", session, model: { current: () => selection } } as unknown as Agent;
+    const expected = [
+      { provider: "vendor", model: "deepseek-flash", source: "task" },
+      { provider: "vendor", model: "deepseek-v4-pro", source: "lane" },
+    ];
+    const stateOf = vi.fn(() => expected.map(({ provider, model }) => ({ provider, model })));
+    context.provide("sessionProjections", { stateOf });
+    const current = vi.fn(() => ({ enabled: false, allowedModels: [] }));
+    context.provide("subagentModelSelection", { current });
+    context.provide("llm", {
+      listModels: async () => expected.map(({ model }) => ({ id: model })),
+      resolveCallConfig: async (choice: unknown) => choice,
+    });
 
-    const parent = { id: "parent-session-1" } as unknown as Agent;
     const dispatched = await context.tools.get("launch_legion")!.execute(
       {
         teamId: "legion-tool-demo",
@@ -755,25 +942,28 @@ describe("launch_legion tool through the Loader", () => {
           goal: "两条 lane 各走各的路由",
           tasks: [
             { laneId: "lane_plan", title: "出计划", modelRef: "deepseek-flash" },
-            { laneId: "lane_code", title: "照计划写", modelRef: "deepseek-v4-pro" },
+            { laneId: "lane_code", title: "照计划写" },
           ],
         }),
       },
       mockExec(parent),
-    ) as { runId: string; tasks: Array<{ laneId: string; modelRef?: string }> };
+    ) as { runId: string; tasks: Array<{ modelRef?: string; modelRoute: unknown }> };
 
     expect(dispatched.tasks.map((item) => item.modelRef)).toEqual(["deepseek-flash", "deepseek-v4-pro"]);
+    expect(dispatched.tasks.map((item) => item.modelRoute)).toStrictEqual(expected);
 
     const settled = await context.tools.get("legion_run")!.execute(
       { runId: dispatched.runId, wait: true },
       mockExec(parent),
-    ) as { tasks: Array<{ laneId: string; modelRef?: string }> };
+    ) as typeof dispatched;
     expect(settled.tasks.map((item) => item.modelRef)).toEqual(["deepseek-flash", "deepseek-v4-pro"]);
+    expect(settled.tasks.map((item) => item.modelRoute)).toStrictEqual(expected);
+    expect(stateOf).toHaveBeenCalledWith(session, "subagentModelSelectionPolicy");
+    expect(current).not.toHaveBeenCalled();
 
-    // 真派下去的那一份也要各是自己的路由（裸模型名解析成 `{ model }`，不带 provider）。
     const routes = new Map(started.map((item) => [String(item.request.label), item.request.agentOptions]));
-    expect(routes.get("lane_plan")).toEqual({ model: "deepseek-flash" });
-    expect(routes.get("lane_code")).toEqual({ model: "deepseek-v4-pro" });
+    expect(routes.get("lane_plan")).toStrictEqual({ ...selection, reasoningEffort: undefined });
+    expect(routes.get("lane_code")).toStrictEqual({ provider: "vendor", model: "deepseek-v4-pro", reasoningEffort: undefined });
   });
 
   // 一次 run 可以只跑队伍的一部分 lane：从队伍继承来的跨 lane 引用（依赖/汇报/指挥/交接）
