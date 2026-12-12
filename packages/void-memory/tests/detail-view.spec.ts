@@ -14,7 +14,8 @@ import type {
   MemorySearchHit,
 } from "../src/memory-library.js";
 
-const PROFILE = { home: "E:/isolated", name: "web" };
+const ISOLATED_HOME = path.resolve("isolated-home");
+const PROFILE = { home: ISOLATED_HOME, name: "web" };
 const DATA_ROOT = resolveVoidDataRoot({ dshHome: PROFILE.home, profile: PROFILE.name });
 
 const ENTRY_ID = "20260922-0001";
@@ -292,7 +293,7 @@ describe("void-memory 业务视图", () => {
 
   it("每个操作都核对档案：换一个 profile 就不许串着用", async () => {
     const { memory } = views();
-    const other = { home: "E:/isolated", name: "headless" };
+    const other = { home: ISOLATED_HOME, name: "headless" };
     const mismatch = /业务视图的档案与记忆数据根不一致/;
     await expect(memory.list(other)).rejects.toThrow(mismatch);
     await expect(memory.detail({ ...other, itemId: ENTRY_ITEM })).rejects.toThrow(mismatch);

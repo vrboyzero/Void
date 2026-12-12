@@ -1,6 +1,8 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+
+const ISOLATED_HOME = path.resolve("isolated-home");
 import { afterAll, describe, expect, it } from "vitest";
 import { resolveVoidDataRoot } from "@void/void-soul";
 import {
@@ -449,7 +451,7 @@ describe("void-legion detail views", () => {
 
   it("refuses to answer when the asked profile is not the one the service uses", async () => {
     const { teams } = viewsOf(fakeHost());
-    await expect(teams.list({ home: "E:/isolated", name: "headless" })).rejects.toThrow(/业务视图的档案与军团数据根不一致：请求 headless/);
+    await expect(teams.list({ home: ISOLATED_HOME, name: "headless" })).rejects.toThrow(/业务视图的档案与军团数据根不一致：请求 headless/);
   });
 
   it("reports a missing data root as an error, not an empty list", async () => {
@@ -854,7 +856,7 @@ describe("void-legion detail views", () => {
 
   it("checks the profile on every operation, not only on the list", async () => {
     const { teams, runs } = viewsOf(fakeHost());
-    const other = { home: "E:/isolated", name: "headless" };
+    const other = { home: ISOLATED_HOME, name: "headless" };
     const mismatch = /业务视图的档案与军团数据根不一致：请求 headless/;
     // 只查列表的话，直接按 id 打详情、保存、动作都能绕过核对。
     await expect(teams.detail({ ...other, itemId: "demo-team" })).rejects.toThrow(mismatch);

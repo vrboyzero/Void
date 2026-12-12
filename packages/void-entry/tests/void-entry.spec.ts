@@ -1,3 +1,4 @@
+import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
 import Loader from "@deepseek-ai/cordis-plugin-loader";
@@ -142,7 +143,10 @@ describe("void-entry host routes (webServer is optional and late)", () => {
   });
 
   it("uses an explicit isolated home and never falls back to the default home", () => {
-    expect(resolveProfileLocation({ get: () => undefined }, { DSH_HOME: "E:/isolated", DSH_PROFILE: "web" })).toEqual({ home: "E:/isolated", name: "web" });
+    // 平台无关的绝对路径：这里验的是 `DSH_HOME` 优先，不是某个盘符。
+    const isolated = path.resolve("isolated-home");
+    expect(resolveProfileLocation({ get: () => undefined }, { DSH_HOME: isolated, DSH_PROFILE: "web" })).toEqual({ home: isolated, name: "web" });
+    expect(resolveProfileLocation({ get: () => undefined }, { DSH_HOME: "relative/home", DSH_PROFILE: "web" })).toBeUndefined();
     expect(resolveProfileLocation({ get: () => undefined }, {})).toBeUndefined();
   });
 

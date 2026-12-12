@@ -1,9 +1,13 @@
+import path from "node:path";
+
+/** 平台无关的绝对 home：这里验的是路径语义，不是某个盘符。 */
+const ISOLATED_HOME = path.resolve("isolated-home");
 import { describe, expect, it } from "vitest";
 import { resolveVoidDataRoot } from "../src/profile.js";
 import { FACET_VIEW_ID, PROFILE_VIEW_ID, apply, createSoulViews, type SoulViewHost } from "../src/detail-view.js";
 import type { FacetDetail, FacetSummary, ProfileBodyView, ProfileInspection, ProfileSummary, ProfileSuspension, SessionBindingSummary, SoulBodyHistoryEntry, SuspensionEntry } from "../src/soul-library.js";
 
-const PROFILE = { home: "E:/isolated", name: "web" };
+const PROFILE = { home: ISOLATED_HOME, name: "web" };
 const DATA_ROOT = resolveVoidDataRoot({ dshHome: PROFILE.home, profile: PROFILE.name });
 
 const FACET_MARKDOWN = ["---", "id: facet_dev", "name: 开发专家", "summary: 写代码时用", "---", "", "按小步改，每步都跑测试。", ""].join("\n");
@@ -717,7 +721,7 @@ describe("void-soul 业务视图", () => {
 
   it("每个操作都核对档案：换一个 profile 就不许串着用", async () => {
     const { profiles, facets } = views();
-    const other = { home: "E:/isolated", name: "headless" };
+    const other = { home: ISOLATED_HOME, name: "headless" };
     const mismatch = /业务视图的档案与灵魂数据根不一致/;
     await expect(profiles.list(other)).rejects.toThrow(mismatch);
     await expect(profiles.detail({ ...other, itemId: "xiaobei" })).rejects.toThrow(mismatch);

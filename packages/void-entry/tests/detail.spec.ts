@@ -1,3 +1,6 @@
+import path from "node:path";
+
+const ISOLATED_HOME = path.resolve("isolated-home");
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
 import Loader from "@deepseek-ai/cordis-plugin-loader";
@@ -27,7 +30,7 @@ const FakeWebServer = {
   },
 };
 
-const PROFILE = { home: "E:/isolated", name: "web" };
+const PROFILE = { home: ISOLATED_HOME, name: "web" };
 let context: Context | undefined;
 
 beforeEach(() => {

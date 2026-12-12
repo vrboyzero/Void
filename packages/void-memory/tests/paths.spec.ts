@@ -93,6 +93,9 @@ describe("记忆路径守卫", () => {
     await writeFile(path.join(away, "secret.md"), "host secret", "utf8");
     const link = path.join(agentRoot, "MEMORY.md");
     if (!(await makeJunction(path.join(away, "secret.md"), link, context))) return;
+    // 让链接真的坏掉：Windows 的「文件 junction」本来就不解析，Linux 的 symlink 会解析到目标，
+    // 删掉目标后两边都是 ENOENT，测的才是「坏链接放行」这一条。
+    await rm(path.join(away, "secret.md"), { force: true });
     expect(assertMemoryPathInside(root, link)).toBe(link);
     await expect(readFile(link, "utf8")).rejects.toThrow();
   });
