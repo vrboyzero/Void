@@ -10,6 +10,7 @@
 import type { Context } from "@deepseek-ai/cordis";
 import { Service } from "@deepseek-ai/cordis";
 import { dataRootOptions, SoulProfileError, tryResolveVoidDataRoot } from "./profile.js";
+import { loadModelPreferences, saveModelPreference, type ModelPreferenceRow, type SaveModelPreferenceInput, type SavedModelPreference } from "./model-preference.js";
 import {
   bindSessionToProfile,
   createProfile,
@@ -67,6 +68,14 @@ export class SoulLibrary extends Service {
       throw new SoulProfileError("灵魂档案没有数据根，无法读写档案与模组：需要配置 dataDir，或同时提供 profile（DSH_PROFILE）与 dshHome（DSH_HOME）");
     }
     return dataDir;
+  }
+
+  async listModelPreferences(): Promise<ModelPreferenceRow[]> {
+    return loadModelPreferences(this.requireDataDir());
+  }
+
+  async saveModelPreference(input: SaveModelPreferenceInput): Promise<SavedModelPreference> {
+    return saveModelPreference(this.requireDataDir(), input);
   }
 
   async listProfiles(): Promise<ProfileSummary[]> {

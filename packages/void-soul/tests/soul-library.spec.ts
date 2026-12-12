@@ -1,8 +1,9 @@
 import { existsSync } from "node:fs";
-import { appendFile, mkdir, mkdtemp, readFile, symlink, writeFile } from "node:fs/promises";
+import * as filesystem from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rename, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ARCHIVE_ENTRY_NAMES,
   bindSessionToProfile,
@@ -32,10 +33,16 @@ import {
   TRASH_DIRECTORY_NAME,
   unbindSession,
 } from "../src/index.js";
+import { loadModelPreferences, MODEL_PREFERENCE_FILE, saveModelPreference } from "../src/model-preference.js";
+
+vi.mock("node:fs/promises", async (importOriginal) => ({
+  ...await importOriginal<typeof import("node:fs/promises")>(),
+}));
 
 const roots: string[] = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   const { rm } = await import("node:fs/promises");
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
@@ -593,11 +600,12 @@ describe("删档案（2026-09-22 定案：删档案不删记忆、不删聊天�
     };
   }
 
-  it("目录名和档案 id 不是同一个：只搬档案自己的三样，记忆一个字节都不动", async () => {
+  it("目录名和档案 id 不同：归档和手动恢复含偏好，记忆不动", async () => {
     const dataDir = await tempDataDir();
     await writeSoul(dataDir, "小贝");
     await writeMemory(dataDir, "xiaobei");
     await writeArchiveExtras(dataDir, "小贝");
+    await saveModelPreference(dataDir, { agentId: "xiaobei", expectedModelRevision: 0, selection: { provider: "route", model: "sample", reasoningEffort: "off" } });
     await bindSessionToProfile(dataDir, { profileId: "xiaobei", sessionId: "s-1" });
     const memoryBefore = await readMemory(dataDir, "xiaobei");
 
@@ -617,7 +625,7 @@ describe("删档案（2026-09-22 定案：删档案不删记忆、不删聊天�
     expect(deleted.removedDirectory).toBe(true);
     expect(deleted.boundSessions).toEqual(["s-1"]);
     expect(existsSync(archiveDir(dataDir, "小贝"))).toBe(false);
-    // 搬走的三样都在回收站里，一件不少。
+    // 档案文件都在回收站里。
     for (const name of ARCHIVE_ENTRY_NAMES) {
       expect(existsSync(path.join(dataDir, TRASH_DIRECTORY_NAME, path.basename(deleted.movedTo), name))).toBe(true);
     }
@@ -627,6 +635,104 @@ describe("删档案（2026-09-22 定案：删档案不删记忆、不删聊天�
     expect(await loadBindings(dataDir)).toEqual([{ sessionId: "s-1", profileId: "xiaobei" }]);
     // 回收站里的副本不会被当成一份档案列出来。
     expect(await loadProfileSummaries(dataDir)).toEqual([]);
+    const restoredDir = archiveDir(dataDir, "小贝");
+    await mkdir(restoredDir);
+    for (const name of deleted.moved) {
+      await rename(path.join(dataDir, deleted.movedTo, name), path.join(restoredDir, name));
+    }
+    expect(await loadModelPreferences(dataDir)).toEqual([{
+      agentId: "xiaobei", preference: { modelRevision: 1, selection: { provider: "route", model: "sample", reasoningEffort: "off" } },
+    }]);
+    expect(await readMemory(dataDir, "xiaobei")).toEqual(memoryBefore);
+  });
+
+  it("模型偏好搬移失败时恢复已搬走的档案文件，重试仍可回收", async () => {
+    const dataDir = await tempDataDir();
+    await writeSoul(dataDir, "小贝");
+    await writeArchiveExtras(dataDir, "小贝");
+    await saveModelPreference(dataDir, { agentId: "xiaobei", expectedModelRevision: 0, selection: { provider: "p", model: "m" } });
+    const directory = archiveDir(dataDir, "小贝");
+    const soulBefore = await readFile(path.join(directory, "SOUL.md"));
+    const stateBefore = await readFile(path.join(directory, "state.json"));
+    const preferenceBefore = await readFile(path.join(directory, MODEL_PREFERENCE_FILE));
+    const originalRename = filesystem.rename;
+    const failedRename = vi.spyOn(filesystem, "rename").mockImplementation(async (from, to) => {
+      if (from === path.join(directory, MODEL_PREFERENCE_FILE)) throw new Error("模拟偏好文件被占用");
+      return originalRename(from, to);
+    });
+    await expect(deleteProfile(dataDir, { profileId: "xiaobei" })).rejects.toThrow("模拟偏好文件被占用");
+    failedRename.mockRestore();
+    expect(await readFile(path.join(directory, "SOUL.md"))).toEqual(soulBefore);
+    expect(await readFile(path.join(directory, "state.json"))).toEqual(stateBefore);
+    expect(await readFile(path.join(directory, MODEL_PREFERENCE_FILE))).toEqual(preferenceBefore);
+    expect(existsSync(path.join(directory, "history", SOUL_HISTORY_LOG_FILE))).toBe(true);
+    expect(existsSync(path.join(dataDir, TRASH_DIRECTORY_NAME, DELETION_LOG_FILE))).toBe(false);
+    await expect(deleteProfile(dataDir, { profileId: "xiaobei" })).resolves.toMatchObject({ moved: [...ARCHIVE_ENTRY_NAMES] });
+  });
+
+  it("删除留痕写入失败时恢复档案与记忆，保留旧日志且重试可回收", async () => {
+    const dataDir = await tempDataDir();
+    await writeSoul(dataDir, "小贝");
+    await writeMemory(dataDir, "xiaobei");
+    await writeArchiveExtras(dataDir, "小贝");
+    await saveModelPreference(dataDir, {
+      agentId: "xiaobei", expectedModelRevision: 0, selection: { provider: "route", model: "sample", reasoningEffort: "off" },
+    });
+
+    const directory = archiveDir(dataDir, "小贝");
+    const soulPath = path.join(directory, "SOUL.md");
+    const statePath = path.join(directory, "state.json");
+    const historyPath = path.join(directory, SOUL_HISTORY_DIRECTORY_NAME, SOUL_HISTORY_LOG_FILE);
+    const preferencePath = path.join(directory, MODEL_PREFERENCE_FILE);
+    const soulBefore = await readFile(soulPath);
+    const stateBefore = await readFile(statePath);
+    const historyBefore = await readFile(historyPath);
+    const preferenceBefore = await readFile(preferencePath);
+    const memoryBefore = await readMemory(dataDir, "xiaobei");
+
+    const deletionLogPath = path.join(dataDir, TRASH_DIRECTORY_NAME, DELETION_LOG_FILE);
+    const previousLog = Buffer.from('{"profileId":"previous"}\n');
+    await mkdir(path.dirname(deletionLogPath), { recursive: true });
+    await writeFile(deletionLogPath, previousLog);
+    const appendFailure = Object.assign(new Error("模拟 ENOSPC 留痕失败"), { code: "ENOSPC" });
+    const failedAppend = vi.spyOn(filesystem, "appendFile").mockRejectedValue(appendFailure);
+
+    await expect(deleteProfile(dataDir, { profileId: "xiaobei" })).rejects.toThrow("模拟 ENOSPC 留痕失败");
+    failedAppend.mockRestore();
+
+    expect(await readFile(soulPath)).toEqual(soulBefore);
+    expect(await readFile(statePath)).toEqual(stateBefore);
+    expect(await readFile(historyPath)).toEqual(historyBefore);
+    expect(await readFile(preferencePath)).toEqual(preferenceBefore);
+    expect(await readMemory(dataDir, "xiaobei")).toEqual(memoryBefore);
+    expect(await readFile(deletionLogPath)).toEqual(previousLog);
+
+    await expect(deleteProfile(dataDir, { profileId: "xiaobei" })).resolves.toMatchObject({
+      moved: [...ARCHIVE_ENTRY_NAMES], leftBehind: [], removedDirectory: true,
+    });
+    const lines = (await readFile(deletionLogPath, "utf8")).trim().split("\n");
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toBe(previousLog.toString("utf8").trim());
+    expect(JSON.parse(lines[1] ?? "{}")).toMatchObject({ profileId: "xiaobei", removedDirectory: true });
+    expect(await readMemory(dataDir, "xiaobei")).toEqual(memoryBefore);
+  });
+
+  it("损坏偏好按原始字节归档，手动恢复后仍是单卡不可读", async () => {
+    const dataDir = await tempDataDir();
+    await writeSoul(dataDir, "小贝");
+    const original = Buffer.from([0xff, 0xfe, 0x7b, 0x00]);
+    const file = path.join(archiveDir(dataDir, "小贝"), MODEL_PREFERENCE_FILE);
+    await writeFile(file, original);
+    expect(await loadModelPreferences(dataDir)).toEqual([{ agentId: "xiaobei", error: "unreadable" }]);
+    const deleted = await deleteProfile(dataDir, { profileId: "xiaobei" });
+    expect(deleted.moved).toEqual(["SOUL.md", MODEL_PREFERENCE_FILE]);
+    expect(await readFile(path.join(dataDir, deleted.movedTo, MODEL_PREFERENCE_FILE))).toEqual(original);
+    await mkdir(archiveDir(dataDir, "小贝"));
+    for (const name of deleted.moved) {
+      await rename(path.join(dataDir, deleted.movedTo, name), path.join(archiveDir(dataDir, "小贝"), name));
+    }
+    expect(await readFile(file)).toEqual(original);
+    expect(await loadModelPreferences(dataDir)).toEqual([{ agentId: "xiaobei", error: "unreadable" }]);
   });
 
   it("目录名正好就是档案 id：记忆留在原地，目录不删", async () => {
@@ -683,6 +789,31 @@ describe("删档案（2026-09-22 定案：删档案不删记忆、不删聊天�
     await writeSoul(dataDir, "小贝");
     await expect(deleteProfile(dataDir, { profileId: "nope" })).rejects.toThrow("没有这份档案: nope");
     expect(existsSync(path.join(archiveDir(dataDir, "小贝"), "SOUL.md"))).toBe(true);
+  });
+
+  it("回收站是 junction 时拒绝归档，库外和原档案不动", async () => {
+    const dataDir = await tempDataDir();
+    const outside = await tempDataDir();
+    await writeSoul(dataDir, "小贝");
+    await saveModelPreference(dataDir, { agentId: "xiaobei", expectedModelRevision: 0, selection: { provider: "p", model: "m" } });
+    await symlink(outside, path.join(dataDir, TRASH_DIRECTORY_NAME), "junction");
+    await expect(deleteProfile(dataDir, { profileId: "xiaobei" })).rejects.toThrow(/回收站.*链接/);
+    expect(existsSync(path.join(outside, DELETION_LOG_FILE))).toBe(false);
+    expect(existsSync(path.join(archiveDir(dataDir, "小贝"), "SOUL.md"))).toBe(true);
+    expect(await loadModelPreferences(dataDir)).toEqual([{
+      agentId: "xiaobei", preference: { modelRevision: 1, selection: { provider: "p", model: "m" } },
+    }]);
+  });
+
+  it("绑定表损坏时在归档前失败，保留原来的档案和模型偏好", async () => {
+    const dataDir = await tempDataDir();
+    await writeSoul(dataDir, "小贝");
+    await saveModelPreference(dataDir, { agentId: "xiaobei", expectedModelRevision: 0, selection: null });
+    await writeFile(path.join(dataDir, RUNTIME_DIRECTORY_NAME, "session-bindings.json"), "{", "utf8");
+    await expect(deleteProfile(dataDir, { profileId: "xiaobei" })).rejects.toThrow("会话绑定文件损坏");
+    expect(existsSync(path.join(dataDir, TRASH_DIRECTORY_NAME))).toBe(false);
+    expect(existsSync(path.join(archiveDir(dataDir, "小贝"), "SOUL.md"))).toBe(true);
+    expect(await loadModelPreferences(dataDir)).toEqual([{ agentId: "xiaobei", preference: { modelRevision: 1, selection: null } }]);
   });
 
   it("档案目录是链接：拒绝删，链接外面那份档案一个字节都不动", async () => {
@@ -866,7 +997,7 @@ describe("停用/启用一份档案（2026-09-23：只改一个布尔值，不�
     expect(existsSync(path.join(archiveDir(dataDir, "小贝"), "state.json"))).toBe(false);
   });
 
-  it("回收范围预览：目录名与档案 id 不同名时目录会走，同名时只搬三样、目录留着", async () => {
+  it("回收范围预览：包含模型偏好，记忆与档案目录同名时只逐项归档", async () => {
     const dataDir = await tempDataDir();
     await writePair(dataDir);
     const different = await inspectProfile(dataDir, "xiaobei");
@@ -874,6 +1005,7 @@ describe("停用/启用一份档案（2026-09-23：只改一个布尔值，不�
       [path.join("agents", "小贝", "SOUL.md"), "move"],
       [path.join("agents", "小贝", "state.json"), "move"],
       [path.join("agents", "小贝", SOUL_HISTORY_DIRECTORY_NAME), "move"],
+      [path.join("agents", "小贝", MODEL_PREFERENCE_FILE), "move"],
       [path.join("agents", "小贝"), "move"],
       [path.join("agents", "xiaobei"), "keep"],
       ["sessions/（在 DSH_HOME 下，不在数据根里）", "keep"],
@@ -881,7 +1013,7 @@ describe("停用/启用一份档案（2026-09-23：只改一个布尔值，不�
       [path.join("legion", "teams"), "keep"],
       [path.join(TRASH_DIRECTORY_NAME, DELETION_LOG_FILE), "append"],
     ]);
-    expect(different.reclaimScope[4]?.what).toContain("MEMORY.md");
+    expect(different.reclaimScope[5]?.what).toContain("MEMORY.md");
 
     // 目录名正好是档案 id：同一行路径不能出现两遍，记忆与目录并成一条说清。
     const sameDir = await tempDataDir();
@@ -889,7 +1021,7 @@ describe("停用/启用一份档案（2026-09-23：只改一个布尔值，不�
     const same = await inspectProfile(sameDir, "xiaoma");
     const paths = same.reclaimScope.map((entry) => entry.path);
     expect(paths).toHaveLength(new Set(paths).size);
-    expect(same.reclaimScope).toHaveLength(8);
+    expect(same.reclaimScope).toHaveLength(9);
     expect(same.reclaimScope.find((entry) => entry.path === path.join("agents", "xiaoma"))).toMatchObject({ action: "keep" });
     expect(same.reclaimScope.find((entry) => entry.path === path.join("agents", "xiaoma"))?.what).toContain("同一层");
     expect(same.reclaimScope.some((entry) => entry.what.includes("搬空之后才删"))).toBe(false);

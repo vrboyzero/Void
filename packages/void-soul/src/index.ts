@@ -160,6 +160,7 @@ export {
   type SuspensionEntry,
 } from "./soul-library.js";
 export { SoulLibrary, type SoulLibraryConfig } from "./soul-service.js";
+export type { ModelSelection } from "./model-preference.js";
 export {
   createRefusalNotifications,
   REFUSAL_NOTIFICATION_SOURCE_ID,

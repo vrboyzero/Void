@@ -14,7 +14,7 @@
  * @module @void/void-soul/src/soul-library
  */
 import { createHash } from "node:crypto";
-import { appendFile, lstat, mkdir, readdir, rename, rmdir, stat, writeFile } from "node:fs/promises";
+import { appendFile, lstat, mkdir, readdir, realpath, rename, rmdir, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { writeFileAtomic } from "./atomic-file.js";
 import { assertPromptRenderable, PROMPT_VARIABLES } from "./facet.js";
@@ -24,6 +24,7 @@ import { SoulProfileError, parseSoulDocument, resolveAgentDirectory } from "./pr
 import { LEGION_TEAMS_DIRECTORY, loadProfileReferences, type ProfileReferences } from "./references.js";
 import { bindSession, loadSessionBindings, loadSoulRegistry, saveSessionBindings, type SoulRecord } from "./registry.js";
 import { readUtf8TextFile } from "./text-file.js";
+import { checkedProfileDirectory, checkModelPreferenceFile, MODEL_PREFERENCE_FILE, withModelPreferenceLock } from "./model-preference.js";
 
 /**
  * 人类入口允许改的档案字段。别的字段一律「不开放编辑」，而不是悄悄接受。
@@ -169,14 +170,14 @@ export const SOUL_HISTORY_DIRECTORY_NAME = "history";
 export const SOUL_HISTORY_LOG_FILE = "soul-log.jsonl";
 
 /**
- * **档案自己的文件**：删档案只搬这三样。
+ * **档案自己的文件**，回收时逐项搬移。
  *
  * 目录里别的东西一律不碰——尤其是记忆（`agents/<档案 id>/` 下的 `MEMORY.md`、`memory/`、
  * `memory.sqlite`、`retracted/`）。档案目录名与档案 id 可以不是同一个目录，但也可以**正好
  * 是同一个**：那种情况下整目录搬走就等于顺手删了记忆，所以这里逐样搬，最后只在目录空了
  * 才 `rmdir`（2026-09-22 定案：删档案不删记忆、不删聊天记录）。
  */
-export const ARCHIVE_ENTRY_NAMES = ["SOUL.md", "state.json", SOUL_HISTORY_DIRECTORY_NAME] as const;
+export const ARCHIVE_ENTRY_NAMES = ["SOUL.md", "state.json", SOUL_HISTORY_DIRECTORY_NAME, MODEL_PREFERENCE_FILE] as const;
 
 /**
  * 底线正文的一版留痕。`revision` 是**被替换掉**的那一版整份文件的修订（16 位内容哈希），
@@ -516,7 +517,7 @@ export async function inspectProfile(dataDir: string, profileId: string): Promis
 /**
  * 真要删这份档案时涉及的地方（19.1「预览回收范围」）。**只是预览**：停用一个字节都不删。
  *
- * 与 `deleteProfile` 的实际行为必须一致：搬的只有档案自己的三样，记忆、聊天记录、会话绑定与
+ * 与 `deleteProfile` 的实际行为必须一致：搬的只有档案自己的白名单文件，记忆、聊天记录、会话绑定与
  * 队伍引用一律留在原地，另加一行删除留痕。档案目录名与档案 id 相同时（记忆就在档案目录里），
  * 目录本身也不会被删——预览要照实说，不能让人以为「删档案＝连目录一起端走」。
  */
@@ -525,15 +526,19 @@ export function reclaimScopeOf(input: { record: SoulRecord; references: ProfileR
   const archiveDirectory = path.join("agents", record.directoryName);
   const memoryDirectory = path.join("agents", record.id);
   const sameDirectory = record.directoryName === record.id;
-  const archiveEntries: ReclaimScopeEntry[] = [
-    { path: path.join(archiveDirectory, "SOUL.md"), what: "底线正文（档案自己的文件）", action: "move" },
-    { path: path.join(archiveDirectory, "state.json"), what: "停用位、角色选择与引导状态", action: "move" },
-    { path: path.join(archiveDirectory, SOUL_HISTORY_DIRECTORY_NAME), what: "底线正文留痕（整份存档与 soul-log.jsonl）", action: "move" },
-  ];
+  const descriptions: Record<(typeof ARCHIVE_ENTRY_NAMES)[number], string> = {
+    "SOUL.md": "底线正文（档案自己的文件）",
+    "state.json": "停用位、角色选择与引导状态",
+    [SOUL_HISTORY_DIRECTORY_NAME]: "底线正文留痕（整份存档与 soul-log.jsonl）",
+    [MODEL_PREFERENCE_FILE]: "档案的模型与推理偏好（如有）",
+  };
+  const archiveEntries = ARCHIVE_ENTRY_NAMES.map((name): ReclaimScopeEntry => ({
+    path: path.join(archiveDirectory, name), what: descriptions[name], action: "move",
+  }));
   // 目录名与档案 id 相同时，档案目录本身就是记忆目录：不写两条同名路径，把「目录留着」与
   // 「记忆不动」并成一条说清，免得面板上同一行路径出现两遍。
   const memoryEntries: ReclaimScopeEntry[] = sameDirectory
-    ? [{ path: archiveDirectory, what: "记忆与档案目录是同一层：MEMORY.md、memory/、memory.sqlite、retracted/ 与目录本身都不动，只搬上面三样", action: "keep" }]
+    ? [{ path: archiveDirectory, what: "记忆与档案目录是同一层：MEMORY.md、memory/、memory.sqlite、retracted/ 与目录本身都不动，只搬上面列出的档案文件", action: "keep" }]
     : [
         { path: archiveDirectory, what: "档案目录本身（搬空之后才删）", action: "move" },
         { path: memoryDirectory, what: "记忆：MEMORY.md、memory/、memory.sqlite、retracted/", action: "keep" },
@@ -601,7 +606,7 @@ export async function createProfile(dataDir: string, input: {
 }
 
 /**
- * 删一份档案：把**档案自己的文件**（`SOUL.md`、`state.json`、`history/`）搬进回收站，
+ * 删一份档案：把**档案自己的白名单文件**（`SOUL.md`、`state.json`、`history/`、`model-preference.json`）搬进回收站，
  * 其余一律不动（2026-09-22 定案：删档案不删记忆、不删聊天记录）。
  *
  * 三条边界：
@@ -620,52 +625,74 @@ export async function deleteProfile(dataDir: string, input: {
   expectedRevision?: string;
   note?: string | undefined;
 }): Promise<ProfileDeletion> {
-  const record = await requireProfile(dataDir, input.profileId);
-  const raw = await readUtf8TextFile(record.soulPath, "档案 SOUL.md");
-  if (input.expectedRevision !== undefined) assertRevision("档案", input.expectedRevision, revisionOf(raw));
-  const archiveDirectory = path.dirname(record.soulPath);
-  const agentsRoot = path.resolve(dataDir, "agents");
-  if (path.dirname(archiveDirectory) !== agentsRoot) {
-    throw new SoulProfileError(`档案目录不在 agents 下，拒绝删除: ${archiveDirectory}`);
-  }
-  // 注册表已经拒过链接目录；这里是「从读到删」之间的兜底，别把它当成主门禁。
-  if ((await lstat(archiveDirectory)).isSymbolicLink()) {
-    throw new SoulProfileError(`档案目录是链接，拒绝删除: ${record.directoryName}（先把链接本身挪走再删）`);
-  }
-  const trashDir = await reserveTrashDir(path.join(dataDir, TRASH_DIRECTORY_NAME), `${stampForTrash()}-${record.directoryName}`);
-  const moved: string[] = [];
-  for (const name of ARCHIVE_ENTRY_NAMES) {
-    const from = path.join(archiveDirectory, name);
-    if (!(await exists(from))) continue;
-    await moveArchiveEntry(from, path.join(trashDir, name), record, name);
-    moved.push(name);
-  }
-  const leftBehind = (await readdir(archiveDirectory)).sort();
-  let removedDirectory = false;
-  if (leftBehind.length === 0) {
-    // 目录空了才删：`rmdir` 对非空目录会失败，这一句同时也是「没碰记忆」的兜底。
-    await rmdir(archiveDirectory);
-    removedDirectory = true;
-  }
-  const boundSessions = [...(await loadSessionBindings(dataDir))]
-    .filter(([, agentId]) => agentId === record.id)
-    .map(([sessionId]) => sessionId)
-    .sort();
-  const deletion: ProfileDeletion = {
-    profileId: record.id,
-    name: record.frontMatter.name,
-    directoryName: record.directoryName,
-    archiveDirectory: `agents/${record.directoryName}`,
-    memoryDirectory: `agents/${record.id}`,
-    movedTo: `${TRASH_DIRECTORY_NAME}/${path.basename(trashDir)}`,
-    moved,
-    leftBehind,
-    removedDirectory,
-    boundSessions,
-    at: new Date().toISOString(),
-  };
-  await appendDeletionLog(dataDir, deletion, scalarText(input.note, "删除原因"));
-  return deletion;
+  return withModelPreferenceLock(dataDir, input.profileId, async (root, record) => {
+    const archiveDirectory = await checkedProfileDirectory(root, record);
+    const raw = await readUtf8TextFile(record.soulPath, "档案 SOUL.md");
+    if (input.expectedRevision !== undefined) assertRevision("档案", input.expectedRevision, revisionOf(raw));
+    await checkModelPreferenceFile(path.join(archiveDirectory, MODEL_PREFERENCE_FILE));
+    const note = scalarText(input.note, "删除原因");
+    const boundSessions = [...(await loadSessionBindings(root))]
+      .filter(([, agentId]) => agentId === record.id)
+      .map(([sessionId]) => sessionId)
+      .sort();
+    const trashDir = await reserveTrashDir(path.join(root, TRASH_DIRECTORY_NAME), `${stampForTrash()}-${record.directoryName}`);
+    const moved: string[] = [];
+    let removedDirectory = false;
+    try {
+      for (const name of ARCHIVE_ENTRY_NAMES) {
+        const from = path.join(archiveDirectory, name);
+        if (!(await exists(from))) continue;
+        await moveArchiveEntry(from, path.join(trashDir, name), record, name);
+        moved.push(name);
+      }
+      const leftBehind = (await readdir(archiveDirectory)).sort();
+      if (leftBehind.length === 0) {
+        // 留痕提交前先移除空目录，使回执与实际结果一致。若后续失败会在回滚时重建。
+        await rmdir(archiveDirectory);
+        removedDirectory = true;
+      }
+      const deletion: ProfileDeletion = {
+        profileId: record.id,
+        name: record.frontMatter.name,
+        directoryName: record.directoryName,
+        archiveDirectory: `agents/${record.directoryName}`,
+        memoryDirectory: `agents/${record.id}`,
+        movedTo: `${TRASH_DIRECTORY_NAME}/${path.basename(trashDir)}`,
+        moved,
+        leftBehind,
+        removedDirectory,
+        boundSessions,
+        at: new Date().toISOString(),
+      };
+      await appendDeletionLog(root, deletion, note);
+      return deletion;
+    } catch (error) {
+      try {
+        if (removedDirectory) {
+          const agentsDirectory = path.join(root, "agents");
+          if (!(await lstat(agentsDirectory)).isDirectory() || await realpath(agentsDirectory) !== agentsDirectory) {
+            throw new SoulProfileError(`恢复档案时 agents 目录已变化: ${agentsDirectory}`);
+          }
+          // 非递归 mkdir 独占重建。若目标被其他操作占用就停止，不覆盖它。
+          await mkdir(archiveDirectory);
+        }
+        for (const name of [...moved].reverse()) {
+          const target = path.join(archiveDirectory, name);
+          const occupied = await lstat(target).catch((failure: NodeJS.ErrnoException) => {
+            if (failure.code === "ENOENT") return undefined;
+            throw failure;
+          });
+          if (occupied !== undefined) throw new SoulProfileError(`恢复档案时目标已被占用: ${target}`);
+          await rename(path.join(trashDir, name), target);
+        }
+      } catch (recoveryError) {
+        throw new AggregateError([error, recoveryError], `档案回收失败且恢复未完成，请检查 ${archiveDirectory} 与 ${trashDir}`);
+      }
+      // 回滚已恢复档案内容后，空 trash 目录清理失败不能覆盖原始事务错误。
+      await rmdir(trashDir).catch(() => {});
+      throw error;
+    }
+  });
 }
 
 /** 改模组：显示名、简介、正文。id 不许改——改 id 等于换一份模组，应该新建文件。 */
@@ -837,7 +864,19 @@ function stampForTrash(): string {
 
 /** 占一个回收站目录。同一毫秒删两份同名档案也不会撞在一起：撞了就往后编号。 */
 async function reserveTrashDir(root: string, name: string): Promise<string> {
-  await mkdir(root, { recursive: true });
+  await mkdir(root).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "EEXIST") throw error;
+  });
+  if (!(await lstat(root)).isDirectory() || await realpath(root) !== root) {
+    throw new SoulProfileError("回收站目录是链接或不是实际目录，拒绝归档");
+  }
+  const log = await lstat(path.join(root, DELETION_LOG_FILE)).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (log !== undefined && (!log.isFile() || log.nlink !== 1)) {
+    throw new SoulProfileError("回收站删除留痕不是独立的普通文件，拒绝归档");
+  }
   for (let attempt = 1; attempt <= 100; attempt += 1) {
     const candidate = path.join(root, attempt === 1 ? name : `${name}-${attempt}`);
     try {
@@ -862,7 +901,7 @@ async function moveArchiveEntry(from: string, to: string, record: SoulRecord, na
     await rename(from, to);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EXDEV") {
-      throw new SoulProfileError(`回收站与档案不在同一个卷上，搬不动 ${name}: ${record.directoryName}（请手工把 agents/${record.directoryName} 里的 SOUL.md、state.json 与 history/ 挪走）`);
+      throw new SoulProfileError(`回收站与档案不在同一个卷上，搬不动 ${name}: ${record.directoryName}（请手工把 agents/${record.directoryName} 里的 SOUL.md、state.json、history/ 与 ${MODEL_PREFERENCE_FILE} 挪走）`);
     }
     throw error;
   }
