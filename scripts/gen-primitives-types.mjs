@@ -20,13 +20,14 @@
  * 只生成这些。新用一个原语而忘了重新生成，`--check` 会立刻失败；不会出现「声明里有，
  * 但代码里已经不用了」或反过来的情况。
  *
- * 名字从 `lib/types/index.d.ts` 的 re-export 表解析到具体文件，再按名抽取声明（连同
+ * 名字从包的 `types` 入口的 re-export 表解析到具体文件，再按名抽取声明（连同
  * 它上面的 JSDoc）。声明里引用到的包内类型会被递归带上（例如图标的 `IconProps`）。
  *
  * ## 用法
  *
  * ```sh
- * # 默认：读本机已安装的宿主（离线可用）
+ * # 默认：读本机已安装的宿主；没有独立包时用 `.cache/primitives-types/` 里同版本的缓存，
+ * # 缓存缺失才联网下载（下载成功会写回缓存）
  * node scripts/gen-primitives-types.mjs
  *
  * # 指定别的宿主副本（如隔离验证用的那份）
@@ -38,7 +39,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -47,14 +48,17 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const CLIENT_DIR = join(ROOT, "packages/void-entry/src/client");
 const OUTPUT = join(CLIENT_DIR, "primitives.d.ts");
 const MODULE_NAME = "@deepseek-ai/dsh-client-ui-primitives";
+/**
+ * 下载过的类型按版本缓存在这里，`--check` 就不再每次联网。缓存丢失会退回下载，
+ * 下载失败才报错（2026-12-12 复审 R8：门禁曾是 `pack-all.ps1` 第一步的联网依赖）。
+ */
+const CACHE_ROOT = join(ROOT, ".cache/primitives-types");
 
 /**
  * 宿主 dsh 的版本。**仅用于兜底**：本机找不到已安装的宿主时才按这个版本去 npm 取。
  *
- * 0.1.7 起 `@deepseek-ai/dsh-client-ui-primitives` 随宿主发布到磁盘（此前只活在前端
- * bundle 的冻结模块表里），所以默认直接读本机那份——拿到的就是当前在跑的类型，
- * 不存在「忘了改这个常量」的漂移。0.1.5-rc.2 → 0.1.7-rc.1 那次就是漏在这里：图标
- * 改名了而这个常量没动，声明没跟上，真机白屏。
+ * 找不到独立 primitives 包时，优先使用已安装 web frontend 声明的精确依赖版本。
+ * 只有本机也没有 web frontend 时才回退这个版本，避免把旧声明误认为当前宿主契约。
  */
 const HOST_VERSION = "0.1.7-rc.1";
 
@@ -124,7 +128,7 @@ function usedNames() {
 /**
  * 列出台局 npm 全局根目录。
  *
- * 查不到不致命（下面还有按 `HOST_VERSION` 去 npm 取的路径），所以要说明原因再继续。
+ * 查不到时仍可使用显式指定的包，否则回退到 `HOST_VERSION`。
  *
  * @returns 候选根目录；一个都没有时返回空数组。
  */
@@ -143,50 +147,103 @@ function globalRoots() {
 }
 
 /**
- * 找本机已安装的 dsh 里的 primitives 包。
- *
- * 优先读本机那份而不是按版本号去 npm 取：本机装的就是当前在跑的那份，不受忘记改
- * `HOST_VERSION` 影响。0.1.7 起这个包随宿主发布到磁盘，所以这条路径可用。
- *
- * @returns `lib/types` 的绝对路径；本机没有时返回 undefined。
+ * 读取 primitives 包声明的类型入口，兼容不同版本的目录布局。
  */
-function locateInstalledHost() {
+function packageTypes(packageDir) {
+  const manifest = join(packageDir, "package.json");
+  if (!statSync(manifest, { throwIfNoEntry: false })?.isFile()) return undefined;
+  const pkg = JSON.parse(readFileSync(manifest, "utf8"));
+  if (pkg.name !== MODULE_NAME || typeof pkg.types !== "string" || typeof pkg.version !== "string") return undefined;
+  const index = resolve(packageDir, pkg.types);
+  if (!statSync(index, { throwIfNoEntry: false })?.isFile()) return undefined;
+  return { index, root: dirname(index), version: pkg.version };
+}
+
+function locateInstalledHost(roots) {
   const candidates = [];
   // 显式覆盖：装了多个 dsh（比如隔离 DSH_HOME 做验证）时指哪打哪。
   const override = process.env.DSH_HOST_PRIMITIVES_DIR;
-  if (override !== undefined && override !== "") candidates.push(resolve(override));
-  for (const root of globalRoots()) {
+  if (override !== undefined && override !== "") {
+    const installed = packageTypes(resolve(override));
+    if (installed === undefined) throw new Error(`DSH_HOST_PRIMITIVES_DIR 不是有效的 primitives 包：${override}`);
+    return installed;
+  }
+  for (const root of roots) {
     candidates.push(join(root, "@deepseek-ai/dsh/node_modules", MODULE_NAME));
   }
   for (const candidate of candidates) {
-    const root = join(candidate, "lib/types");
-    if (statSync(root, { throwIfNoEntry: false })?.isDirectory()) return root;
+    const installed = packageTypes(candidate);
+    if (installed !== undefined) return installed;
   }
   return undefined;
+}
+
+function installedFrontendVersion(roots) {
+  for (const root of roots) {
+    const manifest = join(root, "@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-web-frontend/package.json");
+    if (!statSync(manifest, { throwIfNoEntry: false })?.isFile()) continue;
+    const pkg = JSON.parse(readFileSync(manifest, "utf8"));
+    const version = pkg.devDependencies?.[MODULE_NAME] ?? pkg.dependencies?.[MODULE_NAME];
+    if (typeof version !== "string" || !/^\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/.test(version)) {
+      throw new Error(`已安装的 web frontend 未声明精确的 ${MODULE_NAME} 版本：${manifest}`);
+    }
+    return version;
+  }
+  return HOST_VERSION;
+}
+
+/** 读按版本缓存的解包目录；版本不符或目录坏掉都当没有。 */
+function cachedPackage(version) {
+  const dir = join(CACHE_ROOT, version, "package");
+  const cached = packageTypes(dir);
+  return cached === undefined || cached.version !== version ? undefined : cached;
+}
+
+/** 把刚解出来的包按版本存进缓存；失败只影响下次是否联网，不阻断本次生成。 */
+function storeCache(version, packageDir) {
+  const target = join(CACHE_ROOT, version, "package");
+  try {
+    rmSync(target, { recursive: true, force: true });
+    mkdirSync(dirname(target), { recursive: true });
+    cpSync(packageDir, target, { recursive: true });
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`缓存 ${MODULE_NAME}@${version} 失败（${reason}），下次仍会联网。\n`);
+  }
 }
 
 /** 定位 primitives 包的类型根目录。 */
 function resolveTypesRoot() {
   if (fromDir !== undefined) {
-    const root = join(resolve(fromDir), "lib/types");
-    if (!statSync(root, { throwIfNoEntry: false })) throw new Error(`--from 下没有 lib/types：${root}`);
-    return { root, cleanup: () => {} };
+    const installed = packageTypes(resolve(fromDir));
+    if (installed === undefined) throw new Error(`--from 下没有有效的 primitives 类型入口：${fromDir}`);
+    return { ...installed, cleanup: () => {} };
   }
-  const installed = locateInstalledHost();
+  const roots = globalRoots();
+  const installed = locateInstalledHost(roots);
   if (installed !== undefined) {
-    process.stderr.write(`用本机已安装的宿主类型：${installed}\n`);
-    return { root: installed, cleanup: () => {} };
+    process.stderr.write(`用本机已安装的宿主类型：${installed.index}\n`);
+    return { ...installed, cleanup: () => {} };
+  }
+  const version = installedFrontendVersion(roots);
+  const cached = cachedPackage(version);
+  if (cached !== undefined) {
+    process.stderr.write(`用缓存的 ${MODULE_NAME}@${version} 类型：${cached.index}\n`);
+    return { ...cached, cleanup: () => {} };
   }
   const temp = mkdtempSync(join(tmpdir(), "primitives-types-"));
-  process.stderr.write(`本机没找到宿主包，从 npm 取 ${MODULE_NAME}@${HOST_VERSION} 的类型...\n`);
-  execFileSync("npm", ["pack", `${MODULE_NAME}@${HOST_VERSION}`, "--pack-destination", temp], {
+  process.stderr.write(`本机没找到宿主包，从 npm 取 ${MODULE_NAME}@${version} 的类型...\n`);
+  execFileSync("npm", ["pack", `${MODULE_NAME}@${version}`, "--pack-destination", temp], {
     stdio: ["ignore", "ignore", "inherit"],
     shell: process.platform === "win32",
   });
   const tarball = readdirSync(temp).find((f) => f.endsWith(".tgz"));
   if (tarball === undefined) throw new Error("npm pack 没有产出 tarball");
   execFileSync("tar", ["-xzf", join(temp, tarball), "-C", temp], { stdio: "inherit" });
-  return { root: join(temp, "package/lib/types"), cleanup: () => rmSync(temp, { recursive: true, force: true }) };
+  const downloaded = packageTypes(join(temp, "package"));
+  if (downloaded === undefined || downloaded.version !== version) throw new Error(`下载的 primitives 包与请求的 ${version} 不一致`);
+  storeCache(version, join(temp, "package"));
+  return { ...downloaded, cleanup: () => rmSync(temp, { recursive: true, force: true }) };
 }
 
 /**
@@ -323,8 +380,8 @@ const PREAMBLE = `/**
  * \`does not provide an export named 'CallId' / 'isJsonValue'\`（方案文档 §20.1）。
  *
  * 声明逐字抄自宿主同版的 \`${MODULE_NAME}\` 的 \`lib/types/**\`：默认读**本机已装**
- * 的那份（可用环境变量 \`DSH_HOST_PRIMITIVES_DIR\` 指定），读不到才按 \`HOST_VERSION\`
- * 去 npm 取。宿主升级后重跑本脚本即可，不必先改常量。
+ * 的那份（可用环境变量 \`DSH_HOST_PRIMITIVES_DIR\` 指定），读不到则按已安装 web
+ * frontend 声明的精确版本去 npm 取。宿主升级后重跑本脚本即可，不必先改常量。
  */`;
 
 /**
@@ -355,8 +412,7 @@ function assertClosure(text, declaredEverywhere, emitted, react) {
     );
   }
 }
-function generate(typesRoot) {
-  const index = join(typesRoot, "index.d.ts");
+function generate(typesRoot, index, version) {
   const table = exportTable(typesRoot, index);
   const wanted = usedNames();
 
@@ -371,7 +427,7 @@ function generate(typesRoot) {
   if (missing.length > 0) {
     throw new Error(
       `这些名字在 ${MODULE_NAME} 的导出表里找不到：${missing.join(", ")}\n` +
-        `确认宿主版本（当前按 ${HOST_VERSION} 生成）与拼写。`,
+        `确认宿主版本（当前按 ${version} 生成）与拼写。`,
     );
   }
 
@@ -429,10 +485,10 @@ function generate(typesRoot) {
   );
 }
 
-const { root, cleanup } = resolveTypesRoot();
+const { root, index, version, cleanup } = resolveTypesRoot();
 let next;
 try {
-  next = generate(root);
+  next = generate(root, index, version);
 } finally {
   cleanup();
 }
@@ -444,10 +500,10 @@ if (current === next) {
 }
 if (check) {
   process.stderr.write(
-    `${relative(ROOT, OUTPUT)} 与宿主 ${HOST_VERSION} 的类型不一致。\n` +
-      `重跑：node scripts/gen-primitives-types.mjs\n`,
+    `${relative(ROOT, OUTPUT)} 与宿主 ${version} 的类型不一致。\n` +
+      `按相同类型来源重跑生成命令，去掉 --check。\n`,
   );
   process.exit(1);
 }
 writeFileSync(OUTPUT, next);
-process.stdout.write(`${relative(ROOT, OUTPUT)} 已更新（按宿主 ${HOST_VERSION} 生成）。\n`);
+process.stdout.write(`${relative(ROOT, OUTPUT)} 已更新（按宿主 ${version} 生成）。\n`);
