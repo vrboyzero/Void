@@ -1,6 +1,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Service, type Context } from "@deepseek-ai/cordis";
+import { bindModelPreferenceRoute } from "./model-preference-route.js";
 import type {} from "@deepseek-ai/cordis-plugin-loader";
 import {
   assertBrowserOrigin,
@@ -305,6 +306,7 @@ export class VoidSuite extends Service {
 
   constructor(ctx: Context) {
     super(ctx, "voidSuite");
+    bindModelPreferenceRoute(ctx);
     // 可选：web 组合里才有的 webServer，用于 host↔client 目录与开关路由。
     //
     // **不能在构造函数里直接 `ctx.get("webServer")` 探测**：本服务的 inject 只声明

@@ -16,6 +16,17 @@
  *
  * @module @void/void-entry/client/remote
  */
+import {
+  MODEL_PREFERENCES_PATH,
+  MODEL_PREFERENCES_READ_PATH,
+  parseModelPreferencesResponse,
+  parseSavedModelPreferenceResponse,
+  parseSaveModelPreferenceInput,
+  type ModelPreferenceRow,
+  type ModelSelection,
+  type SavedModelPreference,
+  type SaveModelPreferenceInput,
+} from './model-preference-protocol.js'
 
 /** schema 的序列化信封（宿主的 `schema.toJSON()`）。节点按 uid 索引，根是顶层 uid。 */
 export interface SchemaEnvelope {
@@ -129,4 +140,92 @@ export async function mutateNamespace(
 /** 把路径寻址的改动表达成一句人话，用于乐观更新与错误提示。 */
 export function describeOp(op: PathOp): string {
   return `${op.path.join(".")} = ${JSON.stringify(op.value)}`;
+}
+
+export type ReadPreferenceCode = 'forbidden' | 'unavailable' | 'invalid-response' | 'transport'
+export type SavePreferenceCode = 'forbidden' | 'invalid' | 'not-found' | 'conflict' | 'locked' | 'unreadable' | 'unknown'
+type PreferenceOutcome<T, Code> = { ok: true; value: T } | { ok: false; code: Code }
+
+export interface ModelPreferenceRemote {
+  read(): Promise<PreferenceOutcome<ModelPreferenceRow[], ReadPreferenceCode>>
+  save(input: SaveModelPreferenceInput): Promise<PreferenceOutcome<SavedModelPreference, SavePreferenceCode>>
+}
+
+export function sameModelSelection(a: ModelSelection | null, b: ModelSelection | null): boolean {
+  return a === null || b === null
+    ? a === b
+    : a.provider === b.provider && a.model === b.model && a.reasoningEffort === b.reasoningEffort
+}
+
+async function preferenceResponse<T>(
+  base: string,
+  path: string,
+  method: 'GET' | 'POST',
+  body: SaveModelPreferenceInput | undefined,
+  resolve: (response: Response) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 15_000)
+  try {
+    // Resolve inside the renderer's entry URL (including a deployment prefix or dsh-app scheme).
+    const response = await fetch(new URL(path.slice(1), base).href, {
+      method, credentials: 'same-origin', mode: 'same-origin', redirect: 'error', cache: 'no-store',
+      headers: body === undefined ? { accept: 'application/json' } : { accept: 'application/json', 'content-type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: controller.signal,
+    })
+    return await resolve(response)
+  } finally {
+    clearTimeout(timeout)
+  }
+}
+
+async function preferenceJson(response: Response): Promise<unknown> {
+  try { return await response.json() } catch { return undefined }
+}
+
+function forbidden(status: number): boolean {
+  return status === 401 || status === 403
+}
+
+/** Only the Connection Fetch carrier. Never acquire a credential or fall back to a raw Host route. */
+export function createModelPreferenceRemote(base = globalThis.document?.baseURI): ModelPreferenceRemote {
+  return {
+    async read() {
+      if (base === undefined) return { ok: false, code: 'unavailable' }
+      try {
+        return await preferenceResponse(base, MODEL_PREFERENCES_READ_PATH, 'GET', undefined, async (response) => {
+          if (!response.ok) return { ok: false, code: forbidden(response.status) ? 'forbidden' : 'unavailable' }
+          const value = parseModelPreferencesResponse(await preferenceJson(response))
+          return value === undefined ? { ok: false, code: 'invalid-response' } : { ok: true, value }
+        })
+      } catch {
+        return { ok: false, code: 'transport' }
+      }
+    },
+    async save(input) {
+      if (base === undefined) return { ok: false, code: 'forbidden' }
+      const body = parseSaveModelPreferenceInput(input)
+      if (body === undefined) return { ok: false, code: 'invalid' }
+      try {
+        return await preferenceResponse(base, MODEL_PREFERENCES_PATH, 'POST', body, async (response) => {
+          const { status } = response
+          if (forbidden(status)) return { ok: false, code: 'forbidden' }
+          if (status === 400 || status === 413 || status === 415) return { ok: false, code: 'invalid' }
+          if (status === 404) return { ok: false, code: 'not-found' }
+          if (status === 409) return { ok: false, code: 'conflict' }
+          if (status === 422) return { ok: false, code: 'unreadable' }
+          if (status === 423) return { ok: false, code: 'locked' }
+          if (response.ok) {
+            const value = parseSavedModelPreferenceResponse(await preferenceJson(response))
+            if (value?.agentId === body.agentId && value.preference.modelRevision === body.expectedModelRevision + 1
+              && sameModelSelection(value.preference.selection, body.selection)) return { ok: true, value }
+          }
+          return { ok: false, code: 'unknown' }
+        })
+      } catch {
+        return { ok: false, code: 'unknown' }
+      }
+    },
+  }
 }

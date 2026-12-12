@@ -16,8 +16,8 @@
  * `does not provide an export named 'CallId' / 'isJsonValue'`（方案文档 §20.1）。
  *
  * 声明逐字抄自宿主同版的 `@deepseek-ai/dsh-client-ui-primitives` 的 `lib/types/**`：默认读**本机已装**
- * 的那份（可用环境变量 `DSH_HOST_PRIMITIVES_DIR` 指定），读不到才按 `HOST_VERSION`
- * 去 npm 取。宿主升级后重跑本脚本即可，不必先改常量。
+ * 的那份（可用环境变量 `DSH_HOST_PRIMITIVES_DIR` 指定），读不到则按已安装 web
+ * frontend 声明的精确版本去 npm 取。宿主升级后重跑本脚本即可，不必先改常量。
  */
 
 declare module "@deepseek-ai/dsh-client-ui-primitives" {
@@ -29,7 +29,7 @@ declare module "@deepseek-ai/dsh-client-ui-primitives" {
 
   /**
    * Render a button.
-   * @param props.variant - visual family (default 'ghost').
+   * @param props.variant - visual family (default 'ghost'); outlined buttons use a DPR-aware inset stroke.
    * @param props.size - 'md' 36px control with 12px corners or 'sm' 28px control with 8px corners.
    * @param props.icon - optional leading 16px icon node.
    * @param ref - native button for focus management and overlay anchors.
@@ -85,10 +85,10 @@ declare module "@deepseek-ai/dsh-client-ui-primitives" {
   }
 
   /** Regular one-pixel IconCordisPluginOutline artwork. */
-  export const IconCordisPluginOutlineRegular: (props: IconProps) => import("react").JSX.Element;
+  export const IconCordisPluginOutlineRegular: (props: IconProps) => React.JSX.Element;
 
   /** Regular one-pixel IconPlusOutline artwork. */
-  export const IconPlusOutlineRegular: (props: IconProps) => import("react").JSX.Element;
+  export const IconPlusOutlineRegular: (props: IconProps) => React.JSX.Element;
 
   /** Shared props for every product icon component. */
   export interface IconProps {
@@ -100,16 +100,16 @@ declare module "@deepseek-ai/dsh-client-ui-primitives" {
   }
 
   /** Regular one-pixel IconQuestionOutline artwork. */
-  export const IconQuestionOutlineRegular: (props: IconProps) => import("react").JSX.Element;
+  export const IconQuestionOutlineRegular: (props: IconProps) => React.JSX.Element;
 
   /** Regular one-pixel IconSearchOutline artwork. */
-  export const IconSearchOutlineRegular: (props: IconProps) => import("react").JSX.Element;
+  export const IconSearchOutlineRegular: (props: IconProps) => React.JSX.Element;
 
   /** Regular one-pixel IconSettingsOutline artwork. */
-  export const IconSettingsOutlineRegular: (props: IconProps) => import("react").JSX.Element;
+  export const IconSettingsOutlineRegular: (props: IconProps) => React.JSX.Element;
 
   /** Regular one-pixel IconTrashOutline artwork. */
-  export const IconTrashOutlineRegular: (props: IconProps) => import("react").JSX.Element;
+  export const IconTrashOutlineRegular: (props: IconProps) => React.JSX.Element;
 
   /**
    * Render a text input with an optional leading icon.

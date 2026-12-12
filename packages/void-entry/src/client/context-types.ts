@@ -24,6 +24,15 @@ export interface VoidSlotRegisterOptions {
   children?: Record<string, unknown>
 }
 
+interface VoidProjectionFace {
+  getSnapshot(): unknown
+  subscribe(listener: () => void): () => void
+}
+
+export interface VoidSessionModelsService {
+  binding?(id: string): { session: { projections?: { faceOf?(name: 'modelSelection'): VoidProjectionFace } } } | undefined
+}
+
 export interface VoidSlotsService {
   register(options: VoidSlotRegisterOptions, component: unknown): () => void
   /** Wait for a slot's declaration lifetime; no-op while undeclared. */

@@ -18,11 +18,16 @@
  *
  * @module @void/void-entry/src/client/agents-panel
  */
-import { createElement as h, useCallback, useEffect, useState, type ReactElement, type ReactNode } from 'react'
+import { createElement as h, useCallback, useEffect, useState, useSyncExternalStore, type ReactElement, type ReactNode } from 'react'
 import { postDetailAction, postFacetSelection } from './api.js'
 import { BRAND_LOGO_DATA_URI } from './brand-logo.js'
-import type { Context } from './context-types.js'
+import type { Context, VoidSessionModelsService } from './context-types.js'
 import { VoidDetails, type DetailViewManifest } from './details.js'
+import { createModelCatalogSource, type ModelCatalogSource } from './model-catalog.js'
+import { createModelPreferenceSource, type ModelPreferenceSource } from './model-preference-draft.js'
+import { ModelPreferenceEditor, type PreferenceEditorProps } from './model-preference-editor.js'
+import { createModelPreferenceRemote } from './remote.js'
+import { SessionModel, type SessionModelProps } from './session-model.js'
 import { BORDER, BORDER_SOFT, BRAND, BUTTON_FILL, DANGER, SURFACE_HOVER, SURFACE_PANEL, TEXT_PRIMARY, TEXT_SECONDARY } from './theme.js'
 
 /** 主面板 key 与侧栏行的 `id` 必须相等，这是配对本身。 */
@@ -219,14 +224,16 @@ export function isCurrentSession(info: SessionRetainShape | undefined): boolean 
 function CurrentSessionReporter(props: {
   id: string
   useRetain: (id: string) => unknown
-  onResolve: (id: string) => void
+  onCurrent: (id: string, current: boolean) => void
 }): null {
   const info = props.useRetain(props.id) as SessionRetainShape | undefined
   const current = isCurrentSession(info)
-  const { id, onResolve } = props
+  const { id, onCurrent } = props
   useEffect(() => {
-    if (current) onResolve(id)
-  }, [current, id, onResolve])
+    if (!current) return
+    onCurrent(id, true)
+    return () => onCurrent(id, false)
+  }, [current, id, onCurrent])
   return null
 }
 
@@ -337,6 +344,7 @@ function Card(props: {
   onNeedFacets: () => void
   onLoadFacet: (card: VoidAgentCard, facetId: string | null) => void
   facetBusy: boolean
+  modelPreference: Omit<PreferenceEditorProps, 'agentId' | 'agentName'> | undefined
 }): ReactElement {
   const { card, currentSession, onBind, bindBusy, selected, onSelect, facets, onNeedFacets, onLoadFacet, facetBusy } = props
 
@@ -443,6 +451,9 @@ function Card(props: {
         },
       }, facetBusy ? '加载中…' : '加载模组'),
     ),
+    props.modelPreference === undefined ? null : h(ModelPreferenceEditor, {
+      ...props.modelPreference, agentId: card.id, agentName: card.name,
+    }),
   )
 }
 
@@ -484,7 +495,20 @@ function TabButton(props: {
  * 门禁不做复杂流程（用户 2026-09-26 裁定：用户总是先进入会话才会改选 Agent，
  * 空态只可能是刻意构造的）。
  */
-export function VoidAgentsPage(props: Record<string, unknown> = {}): ReactElement {
+interface VoidAgentsProps extends Pick<SessionModelProps, 'useSessionModelSelection'>, Record<string, unknown> {
+  readonly modelCatalog?: ModelCatalogSource
+  readonly modelPreferences?: ModelPreferenceSource
+}
+
+const absentSnapshot = () => undefined
+const absentSubscription = () => () => {}
+
+export function VoidAgentsPage(props: VoidAgentsProps = {}): ReactElement {
+  const { modelCatalog, modelPreferences, useSessionModelSelection } = props
+  const catalog = useSyncExternalStore(modelCatalog?.subscribe ?? absentSubscription, modelCatalog?.snapshot ?? absentSnapshot, absentSnapshot)
+  const preferences = useSyncExternalStore(modelPreferences?.subscribe ?? absentSubscription, modelPreferences?.getSnapshot ?? absentSnapshot, absentSnapshot)
+  const modelEditor = modelCatalog === undefined || modelPreferences === undefined || catalog === undefined || preferences === undefined
+    ? undefined : { actions: modelPreferences, preferences, catalog, catalogSource: modelCatalog }
   const [tab, setTab] = useState<PanelTab>('agents')
   /**
    * 非 Agent 页签**第一次打开后保持挂载**，只切 `display`。
@@ -513,7 +537,11 @@ export function VoidAgentsPage(props: Record<string, unknown> = {}): ReactElemen
   /** 每张卡下拉里**暂存**的选择；没暂存过就用卡片自己的当前模组。 */
   const [drafts, setDrafts] = useState<Readonly<Record<string, string>>>({})
 
-  const onResolve = useCallback((id: string) => setCurrentSession(id), [])
+  const onCurrent = useCallback((id: string, current: boolean) => {
+    setCurrentSession(previous => current ? id : previous === id ? undefined : previous)
+  }, [])
+
+  useEffect(() => { void modelPreferences?.refresh() }, [modelPreferences, reloadToken])
 
   // 全局座位：由 `ui-session` 声明合并进 GlobalStandardProps，每个 slot 组件都能拿到。
   const useSessions = props.useSessions as ((selector: (value: unknown) => unknown) => unknown) | undefined
@@ -627,7 +655,7 @@ export function VoidAgentsPage(props: Record<string, unknown> = {}): ReactElemen
       ? h('button', {
           type: 'button',
           'data-void-agents-reload': '',
-          onClick: () => setReloadToken((value) => value + 1),
+          onClick: () => { modelCatalog?.invalidate(); setReloadToken((value) => value + 1) },
           style: {
             fontSize: 12, color: TEXT_SECONDARY, background: 'transparent',
             border: `1px solid ${BORDER_SOFT}`, borderRadius: 8, padding: '4px 10px', cursor: 'pointer',
@@ -671,8 +699,17 @@ export function VoidAgentsPage(props: Record<string, unknown> = {}): ReactElemen
   })()
 
   const reporters = typeof useRetain === 'function'
-    ? sessionIds.map((id) => h(CurrentSessionReporter, { key: id, id, useRetain, onResolve }))
+    ? sessionIds.map((id) => h(CurrentSessionReporter, { key: id, id, useRetain, onCurrent }))
     : []
+  const modelContext = h('div', { style: { display: 'grid', gap: 8, marginBottom: 12, fontSize: 12, color: TEXT_SECONDARY } },
+    currentSession === undefined ? null : h(SessionModel, { sessionId: currentSession, useSessionModelSelection }),
+    modelEditor === undefined ? null : h('div', null, '军团为此档案派发任务时会读取已保存的偏好。当前会话的模型在 DSH 原生控件中调整。'),
+    preferences?.read.status === 'error'
+      ? h('div', { role: 'status', style: { color: DANGER } }, preferences.read.code === 'forbidden'
+          ? '仅 Host owner 可以读取或保存档案偏好。'
+          : '无法读取档案偏好。可点刷新重读，未保存的草稿会保留。')
+      : null,
+  )
 
   /**
    * Agent 页签的正文。加载中 / 读取失败 / 正常三态都收在这里，
@@ -688,6 +725,7 @@ export function VoidAgentsPage(props: Record<string, unknown> = {}): ReactElemen
         )
       : h('div', null,
           noticeNode,
+          modelContext,
           state.cards.length === 0
             ? h('div', { style: { fontSize: 13, color: TEXT_SECONDARY } },
                 '还没有任何灵魂档案。建一份之后这里会出现它的卡片。')
@@ -695,7 +733,7 @@ export function VoidAgentsPage(props: Record<string, unknown> = {}): ReactElemen
                 'data-void-agents-grid': '',
                 style: {
                   display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))',
+                  gridTemplateColumns: 'repeat(auto-fill, minmax(min(260px, 100%), 1fr))',
                   gap: 12,
                   alignItems: 'start',
                 },
@@ -712,6 +750,7 @@ export function VoidAgentsPage(props: Record<string, unknown> = {}): ReactElemen
                 onNeedFacets: needFacets,
                 onLoadFacet: loadFacet,
                 facetBusy: facetBusy === card.id,
+                modelPreference: modelEditor,
               }))),
         )
 
@@ -752,10 +791,28 @@ export function VoidAgentsPage(props: Record<string, unknown> = {}): ReactElemen
  * `label` 传**纯字符串**（不引 locale 字典）：省一个依赖面，也省一套字典文件。
  */
 export function registerVoidAgents(ctx: Context): void {
-  ctx.slots.inject('main', () => ctx.slots.register({
-    name: 'main',
-    key: VOID_AGENTS_PANEL_ID,
-  }, VoidAgentsPage))
+  ctx.slots.inject('main', () => {
+    const modelCatalog = createModelCatalogSource(ctx)
+    const modelPreferences = createModelPreferenceSource(modelCatalog.snapshot, createModelPreferenceRemote())
+    const events = ctx as Context & { on(event: 'connection/reset', listener: () => void): () => void }
+    const offReset = events.on('connection/reset', () => { void modelPreferences.reset() })
+    const sessionModelSelection = (id: string) => {
+      const sessions = ctx.get('sessions') as VoidSessionModelsService | undefined
+      return sessions?.binding?.(id)?.session?.projections?.faceOf?.('modelSelection')
+    }
+    const cleanup = () => { offReset(); modelPreferences.dispose(); modelCatalog.dispose() }
+    try {
+      const unregister = ctx.slots.register({
+        name: 'main',
+        key: VOID_AGENTS_PANEL_ID,
+        inject: () => ({ modelCatalog, modelPreferences, keyedHooks: { sessionModelSelection } }),
+      }, VoidAgentsPage)
+      return () => { unregister(); cleanup() }
+    } catch (error) {
+      cleanup()
+      throw error
+    }
+  })
 
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
     name: 'sidebar.panellist',
